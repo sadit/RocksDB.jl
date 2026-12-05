@@ -172,13 +172,24 @@ struct RocksDBBatchProxy{K,V}
     wb::WriteBatch
 end
 
+# WriteBatch's put!/delete! take a ColumnFamily handle (a batch is not tied
+# to a DB, so it cannot look a name up), so resolve the dict's column family
+# name to its handle on the dict's DB.
+function _batch_cf(d::RocksDBDict)
+    cf = _cf_arg(d)
+    cf === nothing && return nothing
+    haskey(d.db.column_families, cf) ||
+        throw(ArgumentError("no column family named $(repr(cf)) is open on this DB"))
+    return d.db.column_families[cf]
+end
+
 function Base.setindex!(p::RocksDBBatchProxy{K,V}, v, k) where {K,V}
-    put!(p.wb, _encode_key(p.dict, convert(K, k)), _encode(V, convert(V, v)); cf = nothing)
+    put!(p.wb, _encode_key(p.dict, convert(K, k)), _encode(V, convert(V, v)); cf = _batch_cf(p.dict))
     return p
 end
 
 function Base.delete!(p::RocksDBBatchProxy{K}, k) where {K}
-    delete!(p.wb, _encode_key(p.dict, convert(K, k)); cf = nothing)
+    delete!(p.wb, _encode_key(p.dict, convert(K, k)); cf = _batch_cf(p.dict))
     return p
 end
 

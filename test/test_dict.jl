@@ -100,6 +100,29 @@
         end
     end
 
+    @testset "batch on a non-default column family" begin
+        path = joinpath(dir, "dict5b")
+        db = RocksDB.opendb(path; column_families = ["default", "engine"],
+                            create_missing_column_families = true)
+        d = RocksDB.RocksDBDict{String,String}(db, "engine")
+        try
+            d["gone"] = "soon"
+            RocksDB.batch(d) do b
+                b["x"] = "1"
+                b["y"] = "2"
+                delete!(b, "gone")
+            end
+            @test d["x"] == "1"
+            @test d["y"] == "2"
+            @test !haskey(d, "gone")
+            @test get(db, "x"; cf = "engine") !== nothing
+            @test get(db, "x") === nothing
+            @test get(db, "y") === nothing
+        finally
+            close(d)
+        end
+    end
+
     @testset "ColumnFamilies two-level container" begin
         path = joinpath(dir, "dict6")
         store = RocksDB.ColumnFamilies{String,String}(path; column_families = ["default", "users", "sessions"])
