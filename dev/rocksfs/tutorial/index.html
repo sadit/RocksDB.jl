@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="referrer" content="no-referrer"/><title>RocksFS tutorial: notes per user · RocksDB.jl</title><meta name="title" content="RocksFS tutorial: notes per user · RocksDB.jl"/><meta property="og:title" content="RocksFS tutorial: notes per user · RocksDB.jl"/><meta property="twitter:title" content="RocksFS tutorial: notes per user · RocksDB.jl"/><meta name="description" content="Documentation for RocksDB.jl."/><meta property="og:description" content="Documentation for RocksDB.jl."/><meta property="twitter:description" content="Documentation for RocksDB.jl."/><meta property="og:url" content="https://sadit.github.io/RocksDB.jl/rocksfs/tutorial/"/><meta property="twitter:url" content="https://sadit.github.io/RocksDB.jl/rocksfs/tutorial/"/><link rel="canonical" href="https://sadit.github.io/RocksDB.jl/rocksfs/tutorial/"/><script data-outdated-warner src="../../assets/warner.js"></script><link href="https://cdnjs.cloudflare.com/ajax/libs/lato-font/3.0.0/css/lato-font.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/juliamono/0.63.2/juliamono.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/fontawesome.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/solid.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/brands.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.8/katex.min.css" rel="stylesheet" type="text/css"/><script>documenterBaseURL="../.."</script><script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js" data-main="../../assets/documenter.js"></script><script src="../../search_index.js"></script><script src="../../siteinfo.js"></script><script src="../../../versions.js"></script><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-mocha.css" data-theme-name="catppuccin-mocha"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-macchiato.css" data-theme-name="catppuccin-macchiato"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-frappe.css" data-theme-name="catppuccin-frappe"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-latte.css" data-theme-name="catppuccin-latte"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-dark.css" data-theme-name="documenter-dark" data-theme-primary-dark/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-light.css" data-theme-name="documenter-light" data-theme-primary/><script src="../../assets/themeswap.js"></script></head><body><div id="documenter"><nav class="docs-sidebar"><div class="docs-package-name"><span class="docs-autofit"><a href="../../">RocksDB.jl</a></span></div><button class="docs-search-query input is-rounded is-small is-clickable my-2 mx-auto py-1 px-2" id="documenter-search-query">Search docs (Ctrl + /)</button><ul class="docs-menu"><li><a class="tocitem" href="../../">Home</a></li><li><span class="tocitem">Tutorials</span><ul><li><a class="tocitem" href="../../tutorials/getting_started/">Getting Started</a></li><li><a class="tocitem" href="../../tutorials/compression/">Compression</a></li><li><a class="tocitem" href="../../tutorials/iteration/">Iteration and Range Scans</a></li><li><a class="tocitem" href="../../tutorials/batches/">Write Batches</a></li><li><a class="tocitem" href="../../tutorials/column_families/">Column Families</a></li><li><a class="tocitem" href="../../tutorials/ttl/">TTL Databases</a></li><li><a class="tocitem" href="../../tutorials/compaction/">Compaction</a></li><li><a class="tocitem" href="../../tutorials/snapshots/">Snapshots</a></li><li><a class="tocitem" href="../../tutorials/backups/">Backups</a></li><li><a class="tocitem" href="../../tutorials/tier1_escape_hatch/">Tier 1 Escape Hatch</a></li><li><a class="tocitem" href="../../tutorials/mixing_tiers/">Mixing Tier 2 and Tier 3</a></li></ul></li><li><span class="tocitem">RocksFS (Tier 3)</span><ul><li><a class="tocitem" href="../">RocksFS: a file system on RocksDB</a></li><li class="is-active"><a class="tocitem" href>RocksFS tutorial: notes per user</a><ul class="internal"><li><a class="tocitem" href="#1.-Opening-a-base"><span>1. Opening a base</span></a></li><li><a class="tocitem" href="#2.-Writing-and-reading"><span>2. Writing and reading</span></a></li><li><a class="tocitem" href="#3.-Looking-around"><span>3. Looking around</span></a></li><li><a class="tocitem" href="#4.-Scanning-a-directory"><span>4. Scanning a directory</span></a></li><li><a class="tocitem" href="#5.-Overwriting"><span>5. Overwriting</span></a></li><li><a class="tocitem" href="#6.-Removing"><span>6. Removing</span></a></li><li><a class="tocitem" href="#7.-Batches"><span>7. Batches</span></a></li><li><a class="tocitem" href="#8.-Read,-check-and-write:-lock(f,-fs)"><span>8. Read, check and write: <code>lock(f, fs)</code></span></a></li><li><a class="tocitem" href="#9.-A-mount-for-large-blobs"><span>9. A mount for large blobs</span></a></li><li><a class="tocitem" href="#10.-Closing-and-reopening"><span>10. Closing and reopening</span></a></li><li><a class="tocitem" href="#11.-A-read-only-reader-in-another-process"><span>11. A read-only reader in another process</span></a></li><li><a class="tocitem" href="#12.-Backup-and-restore"><span>12. Backup and restore</span></a></li><li><a class="tocitem" href="#13.-Compaction"><span>13. Compaction</span></a></li><li><a class="tocitem" href="#14.-Dump,-load-and-import"><span>14. Dump, load and import</span></a></li></ul></li><li><a class="tocitem" href="../reference/">RocksFS reference</a></li><li><a class="tocitem" href="../design/">RocksFS design</a></li></ul></li><li><span class="tocitem">API Reference</span><ul><li><a class="tocitem" href="../../reference/tier2/">Tier 2</a></li><li><a class="tocitem" href="../../reference/tier3/">Tier 3</a></li></ul></li></ul><div class="docs-version-selector field has-addons"><div class="control"><span class="docs-label button is-static is-size-7">Version</span></div><div class="docs-selector control is-expanded"><div class="select is-fullwidth is-size-7"><select id="documenter-version-selector"></select></div></div></div></nav><div class="docs-main"><header class="docs-navbar"><a class="docs-sidebar-button docs-navbar-link fa-solid fa-bars is-hidden-desktop" id="documenter-sidebar-button" href="#"></a><nav class="breadcrumb"><ul class="is-hidden-mobile"><li><a class="is-disabled">RocksFS (Tier 3)</a></li><li class="is-active"><a href>RocksFS tutorial: notes per user</a></li></ul><ul class="is-hidden-tablet"><li class="is-active"><a href>RocksFS tutorial: notes per user</a></li></ul></nav><div class="docs-right"><a class="docs-navbar-link" href="https://github.com/sadit/RocksDB.jl" title="View the repository on GitHub"><span class="docs-icon fa-brands"></span><span class="docs-label is-hidden-touch">GitHub</span></a><a class="docs-navbar-link" href="https://github.com/sadit/RocksDB.jl/blob/main/docs/src/rocksfs/tutorial.md" title="Edit source on GitHub"><span class="docs-icon fa-solid"></span></a><a class="docs-settings-button docs-navbar-link fa-solid fa-gear" id="documenter-settings-button" href="#" title="Settings"></a><a class="docs-article-toggle-button fa-solid fa-chevron-up" id="documenter-article-toggle-button" href="javascript:;" title="Collapse all docstrings"></a></div></header><article class="content" id="documenter-page"><h1 id="rocksfs-tutorial"><a class="docs-heading-anchor" href="#rocksfs-tutorial">RocksFS tutorial: notes per user</a><a id="rocksfs-tutorial-1"></a><a class="docs-heading-anchor-permalink" href="#rocksfs-tutorial" title="Permalink"></a></h1><p>This tutorial builds a tiny store of notes per user, the kind of data a web application would keep as small files in folders: a profile per user, a directory of notes, a visit counter, a pending invitation, and some binary blobs. Along the way it uses every operation of RocksFS.</p><p>Every block below was run, in order, as one script with Julia 1.13 and four threads (<code>julia -t 4</code>), and the outputs are shown as comments (<code># ...</code>). Errors are shown as <code># ERROR: ...</code> with the message that <code>showerror</code> prints; the REPL adds a stack trace after it. The temporary folders (<code>/tmp/jl_...</code>) will have other names on your machine.</p><hr/><h2 id="1.-Opening-a-base"><a class="docs-heading-anchor" href="#1.-Opening-a-base">1. Opening a base</a><a id="1.-Opening-a-base-1"></a><a class="docs-heading-anchor-permalink" href="#1.-Opening-a-base" title="Permalink"></a></h2><p><code>openfs(dir)</code> opens the RocksDB database in folder <code>dir</code>, and creates it if it does not exist:</p><pre><code class="language-julia hljs">using RocksDB, RocksDB.RocksFS
+
+dir = joinpath(mktempdir(), &quot;notes&quot;)
+fs = openfs(dir)
+# RocksFS.FS(&quot;/tmp/jl_slcjGi/notes&quot;)</code></pre><p><code>dir</code> is now an ordinary RocksDB folder (<code>CURRENT</code>, <code>MANIFEST-*</code>, <code>*.log</code>, <code>*.sst</code>, <code>LOCK</code>, ...). While <code>fs</code> is open, this process holds RocksDB&#39;s lock on it: no other process can open it for writing (section 11).</p><hr/><h2 id="2.-Writing-and-reading"><a class="docs-heading-anchor" href="#2.-Writing-and-reading">2. Writing and reading</a><a id="2.-Writing-and-reading-1"></a><a class="docs-heading-anchor-permalink" href="#2.-Writing-and-reading" title="Permalink"></a></h2><p><code>write(fs, path, data)</code> writes a whole file and returns the number of bytes written. <code>data</code> is a string or a byte vector. The directories on the way (<code>/users</code>, <code>/users/ana</code>, ...) are not created; they exist because the file is under them.</p><pre><code class="language-julia hljs">write(fs, &quot;/users/ana/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Ana&quot;, &quot;lang&quot;: &quot;es&quot;}&quot;&quot;&quot;)    # 29
+write(fs, &quot;/users/ana/notes/2026-12-01.md&quot;, &quot;# Monday\nBuy rice.&quot;)             # 18
+write(fs, &quot;/users/ana/notes/2026-12-02.md&quot;, &quot;# Tuesday\nCall Luis.&quot;)           # 20
+write(fs, &quot;/users/luis/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Luis&quot;}&quot;&quot;&quot;)                  # 16
+write(fs, &quot;/users/ana/avatar.bin&quot;, UInt8[0x89, 0x50, 0x4e, 0x47])              # 4</code></pre><p><code>read(fs, path)</code> returns the bytes and <code>read(fs, path, String)</code> the text:</p><pre><code class="language-julia hljs">read(fs, &quot;/users/ana/profile.json&quot;, String)    # &quot;{\&quot;name\&quot;: \&quot;Ana\&quot;, \&quot;lang\&quot;: \&quot;es\&quot;}&quot;
+read(fs, &quot;/users/ana/avatar.bin&quot;)              # UInt8[0x89, 0x50, 0x4e, 0x47]</code></pre><p>RocksFS does not interpret the contents. To store a Julia value, serialize it yourself (with JSON.jl, for instance) and parse it when you read it back.</p><hr/><h2 id="3.-Looking-around"><a class="docs-heading-anchor" href="#3.-Looking-around">3. Looking around</a><a id="3.-Looking-around-1"></a><a class="docs-heading-anchor-permalink" href="#3.-Looking-around" title="Permalink"></a></h2><p><code>readdir</code> lists the names directly under a directory, sorted; with <code>join=true</code> it gives full paths. The root is <code>/</code> and is the default:</p><pre><code class="language-julia hljs">readdir(fs)                                    # [&quot;users&quot;]
+readdir(fs, &quot;/users&quot;)                          # [&quot;ana&quot;, &quot;luis&quot;]
+readdir(fs, &quot;/users/ana&quot;)                      # [&quot;avatar.bin&quot;, &quot;notes&quot;, &quot;profile.json&quot;]
+readdir(fs, &quot;/users/ana/notes&quot;; join=true)
+# [&quot;/users/ana/notes/2026-12-01.md&quot;, &quot;/users/ana/notes/2026-12-02.md&quot;]</code></pre><p><code>isdir</code>, <code>isfile</code> and <code>ispath</code> answer as in <code>Base</code>, and <code>get(fs, path, default)</code> reads a file that may not be there without an exception:</p><pre><code class="language-julia hljs">isdir(fs, &quot;/users/ana/notes&quot;)                  # true
+isfile(fs, &quot;/users/ana/notes&quot;)                 # false
+isfile(fs, &quot;/users/ana/profile.json&quot;)          # true
+ispath(fs, &quot;/users/carla&quot;)                     # false
+get(fs, &quot;/users/carla/profile.json&quot;, nothing)  # nothing
+String(get(fs, &quot;/users/ana/profile.json&quot;, UInt8[]))
+# &quot;{\&quot;name\&quot;: \&quot;Ana\&quot;, \&quot;lang\&quot;: \&quot;es\&quot;}&quot;</code></pre><p>What cannot be done throws an <code>FSError</code>, which names the operation, the path and the reason:</p><pre><code class="language-julia hljs">read(fs, &quot;/users/carla/profile.json&quot;)
+# ERROR: RocksFS.read(&quot;/users/carla/profile.json&quot;): no such file
+read(fs, &quot;/users/ana/notes&quot;)
+# ERROR: RocksFS.read(&quot;/users/ana/notes&quot;): is a directory
+readdir(fs, &quot;/users/ana/profile.json&quot;)
+# ERROR: RocksFS.readdir(&quot;/users/ana/profile.json&quot;): is a file, not a directory</code></pre><p>A path is a file or a directory, never both. <code>/users/ana/notes</code> is a directory because files live under it, so it cannot be written as a file, and nothing can be written under the file <code>/users/ana/profile.json</code>:</p><pre><code class="language-julia hljs">write(fs, &quot;/users/ana/notes&quot;, &quot;a file where a directory is&quot;)
+# ERROR: RocksFS.write(&quot;/users/ana/notes&quot;): is a directory
+write(fs, &quot;/users/ana/profile.json/extra&quot;, &quot;a file under a file&quot;)
+# ERROR: RocksFS.write(&quot;/users/ana/profile.json/extra&quot;): /users/ana/profile.json is a file</code></pre><p>Paths start with <code>/</code>, and each component uses only letters, digits, <code>.</code>, <code>_</code> and <code>-</code>:</p><pre><code class="language-julia hljs">write(fs, &quot;users/ana/x&quot;, &quot;no leading slash&quot;)
+# ERROR: RocksFS.write(&quot;users/ana/x&quot;): a path starts with &#39;/&#39; and does not end with one
+write(fs, &quot;/users/ana/my notes.md&quot;, &quot;a space&quot;)
+# ERROR: RocksFS.write(&quot;/users/ana/my notes.md&quot;): invalid component &quot;my notes.md&quot;: letters, digits, &#39;.&#39;, &#39;_&#39; and &#39;-&#39; only, and not &#39;.&#39; or &#39;..&#39;
+write(fs, &quot;/users/ana/../luis/profile.json&quot;, &quot;dot-dot&quot;)
+# ERROR: RocksFS.write(&quot;/users/ana/../luis/profile.json&quot;): invalid component &quot;..&quot;: letters, digits, &#39;.&#39;, &#39;_&#39; and &#39;-&#39; only, and not &#39;.&#39; or &#39;..&#39;</code></pre><p>When a component comes from outside (a user name, a token in a URL), check it with <code>isvalidname</code> before you build the path, and answer &quot;not found&quot; or &quot;invalid&quot; yourself instead of letting the <code>FSError</code> reach the visitor:</p><pre><code class="language-julia hljs">isvalidname(&quot;2026-12-01.md&quot;)    # true
+isvalidname(&quot;my notes.md&quot;)      # false
+isvalidname(&quot;..&quot;)               # false
+
+name = &quot;ana&quot;
+isvalidname(name) ? &quot;/users/$name/profile.json&quot; : nothing    # &quot;/users/ana/profile.json&quot;</code></pre><hr/><h2 id="4.-Scanning-a-directory"><a class="docs-heading-anchor" href="#4.-Scanning-a-directory">4. Scanning a directory</a><a id="4.-Scanning-a-directory-1"></a><a class="docs-heading-anchor-permalink" href="#4.-Scanning-a-directory" title="Permalink"></a></h2><p><code>scan(fs, dir)</code> returns every file under <code>dir</code>, at any depth, as <code>path =&gt; bytes</code>, in key order. It is the way to read something stored as several files (a conversation and its steps) in one pass:</p><pre><code class="language-julia hljs">for (path, bytes) in scan(fs, &quot;/users/ana/notes&quot;)
+    println(path, &quot; =&gt; &quot;, repr(String(bytes)))
+end
+# /users/ana/notes/2026-12-01.md =&gt; &quot;# Monday\nBuy rice.&quot;
+# /users/ana/notes/2026-12-02.md =&gt; &quot;# Tuesday\nCall Luis.&quot;
+
+length(scan(fs))              # 5
+scan(fs, &quot;/users/carla&quot;)      # Pair{String, Vector{UInt8}}[]</code></pre><p>A directory that does not exist scans as empty; it is not an error.</p><p>To list without reading, and to look things up by name or by path pattern, as in the shell:</p><pre><code class="language-julia hljs">filepaths(fs, &quot;/users/ana&quot;)                 # the paths only
+find(fs, &quot;/users&quot;; name=&quot;*.md&quot;)             # every Markdown file under /users
+find(fs, &quot;/users&quot;; type=:dir, maxdepth=1)   # /users and its directories
+glob(fs, &quot;/users/*/notes/2026-12-*.md&quot;)     # by path pattern; ** for any number of directories</code></pre><hr/><h2 id="5.-Overwriting"><a class="docs-heading-anchor" href="#5.-Overwriting">5. Overwriting</a><a id="5.-Overwriting-1"></a><a class="docs-heading-anchor-permalink" href="#5.-Overwriting" title="Permalink"></a></h2><p>Writing an existing file replaces its contents. There is no append: read, change and write back (and if two tasks may do this at once, do it under the lock, section 8).</p><pre><code class="language-julia hljs">write(fs, &quot;/users/ana/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Ana&quot;, &quot;lang&quot;: &quot;en&quot;}&quot;&quot;&quot;)    # 29
+read(fs, &quot;/users/ana/profile.json&quot;, String)    # &quot;{\&quot;name\&quot;: \&quot;Ana\&quot;, \&quot;lang\&quot;: \&quot;en\&quot;}&quot;</code></pre><hr/><h2 id="6.-Removing"><a class="docs-heading-anchor" href="#6.-Removing">6. Removing</a><a id="6.-Removing-1"></a><a class="docs-heading-anchor-permalink" href="#6.-Removing" title="Permalink"></a></h2><p><code>rm(fs, path)</code> removes a file. A directory needs <code>recursive=true</code>, which removes everything under it at once. A missing path is an error unless <code>force=true</code>:</p><pre><code class="language-julia hljs">rm(fs, &quot;/users/ana/avatar.bin&quot;)
+
+rm(fs, &quot;/users/ana/notes&quot;)
+# ERROR: RocksFS.rm(&quot;/users/ana/notes&quot;): is a directory (use recursive=true)
+rm(fs, &quot;/users/ana/notes&quot;; recursive=true)
+readdir(fs, &quot;/users/ana&quot;)                      # [&quot;profile.json&quot;]
+
+rm(fs, &quot;/users/carla&quot;; recursive=true)
+# ERROR: RocksFS.rm(&quot;/users/carla&quot;): no such file or directory
+rm(fs, &quot;/users/carla&quot;; recursive=true, force=true)    # nothing, and no error</code></pre><p>Directories are implicit, so removing the last file of a directory removes the directory too:</p><pre><code class="language-julia hljs">rm(fs, &quot;/users/luis/profile.json&quot;)
+readdir(fs, &quot;/users&quot;)          # [&quot;ana&quot;]
+isdir(fs, &quot;/users/luis&quot;)       # false</code></pre><p>There is no <code>mkdir</code>, and no empty directory to keep a name reserved. If you need a directory to show up before it has content, write a small file in it (a <code>README</code>, a <code>.keep</code>, a <code>meta.json</code>).</p><hr/><h2 id="7.-Batches"><a class="docs-heading-anchor" href="#7.-Batches">7. Batches</a><a id="7.-Batches-1"></a><a class="docs-heading-anchor-permalink" href="#7.-Batches" title="Permalink"></a></h2><p><code>batch(fs) do b ... end</code> stages writes and removals on <code>b</code> and applies them all at once, in one RocksDB write batch. The block&#39;s value is the batch&#39;s value:</p><pre><code class="language-julia hljs">r = batch(fs) do b
+    write(b, &quot;/users/luis/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Luis&quot;}&quot;&quot;&quot;)
+    write(b, &quot;/users/luis/notes/2026-12-03.md&quot;, &quot;# Wednesday\nRepair the bike.&quot;)
+    write(b, &quot;/users/luis/notes/2026-12-04.md&quot;, &quot;# Thursday\nNothing.&quot;)
+    :created
+end
+r                                        # :created
+readdir(fs, &quot;/users/luis/notes&quot;)         # [&quot;2026-12-03.md&quot;, &quot;2026-12-04.md&quot;]</code></pre><p>If one operation fails its check, nothing of the batch is written. Here the first write is fine, the second is not, and Carla&#39;s profile does not appear:</p><pre><code class="language-julia hljs">batch(fs) do b
+    write(b, &quot;/users/carla/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Carla&quot;}&quot;&quot;&quot;)
+    write(b, &quot;/users/luis&quot;, &quot;but /users/luis is a directory&quot;)
+end
+# ERROR: RocksFS.write(&quot;/users/luis&quot;): is a directory
+ispath(fs, &quot;/users/carla&quot;)               # false</code></pre><p>The same holds if the block throws before it ends:</p><pre><code class="language-julia hljs">batch(fs) do b
+    write(b, &quot;/users/carla/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Carla&quot;}&quot;&quot;&quot;)
+    error(&quot;something went wrong before the batch was applied&quot;)
+end
+# ERROR: something went wrong before the batch was applied
+ispath(fs, &quot;/users/carla&quot;)               # false</code></pre><p>Inside the block, <code>fs</code> still shows the base: the staged operations are applied when the block returns.</p><pre><code class="language-julia hljs">seen_inside = batch(fs) do b
+    write(b, &quot;/users/carla/profile.json&quot;, &quot;&quot;&quot;{&quot;name&quot;: &quot;Carla&quot;}&quot;&quot;&quot;)
+    isfile(fs, &quot;/users/carla/profile.json&quot;)       # the base, not the batch
+end
+seen_inside                                       # false
+isfile(fs, &quot;/users/carla/profile.json&quot;)          # true</code></pre><p>Each operation is checked against the base <em>and the operations before it in the batch</em>. This makes it possible to replace a directory by a file of the same name, which takes two steps that cannot be done in the other order and would leave a gap if done separately:</p><pre><code class="language-julia hljs">write(fs, &quot;/users/luis/notes&quot;, &quot;all of Luis&#39;s notes in one file&quot;)
+# ERROR: RocksFS.write(&quot;/users/luis/notes&quot;): is a directory
+
+batch(fs) do b
+    rm(b, &quot;/users/luis/notes&quot;; recursive=true)
+    write(b, &quot;/users/luis/notes&quot;, &quot;all of Luis&#39;s notes in one file&quot;)
+end
+isfile(fs, &quot;/users/luis/notes&quot;)                  # true
+read(fs, &quot;/users/luis/notes&quot;, String)            # &quot;all of Luis&#39;s notes in one file&quot;</code></pre><p>The check also sees what the batch created. After staging <code>/users/carla/drafts/1.md</code>, <code>/users/carla/drafts</code> is a directory for the rest of the batch:</p><pre><code class="language-julia hljs">batch(fs) do b
+    write(b, &quot;/users/carla/drafts/1.md&quot;, &quot;one&quot;)
+    write(b, &quot;/users/carla/drafts&quot;, &quot;the batch already made this a directory&quot;)
+end
+# ERROR: RocksFS.write(&quot;/users/carla/drafts&quot;): is a directory
+ispath(fs, &quot;/users/carla/drafts&quot;)                # false</code></pre><p>Stage the operations on <code>b</code>. A <code>write(fs, ...)</code> inside the block is a separate batch of its own: it is applied immediately, and it stays if the batch fails afterwards.</p><hr/><h2 id="8.-Read,-check-and-write:-lock(f,-fs)"><a class="docs-heading-anchor" href="#8.-Read,-check-and-write:-lock(f,-fs)">8. Read, check and write: <code>lock(f, fs)</code></a><a id="8.-Read,-check-and-write:-lock(f,-fs)-1"></a><a class="docs-heading-anchor-permalink" href="#8.-Read,-check-and-write:-lock(f,-fs)" title="Permalink"></a></h2><p>Each <code>write</code>, <code>rm</code> and <code>batch</code> is atomic, but a read followed by a write is two steps, and another task of the same process can write in between. A visit counter shows it. Eight tasks increase it 100 times each:</p><pre><code class="language-julia hljs">Threads.nthreads()                       # 4
+write(fs, &quot;/users/ana/visits&quot;, &quot;0&quot;)      # 1
+
+function bump!(fs, path)
+    lock(fs) do
+        n = parse(Int, read(fs, path, String))
+        write(fs, path, string(n + 1))
+        n + 1
+    end
+end
+
+@sync for t in 1:8
+    Threads.@spawn for i in 1:100
+        bump!(fs, &quot;/users/ana/visits&quot;)
+    end
+end
+read(fs, &quot;/users/ana/visits&quot;, String)    # &quot;800&quot;</code></pre><p>The same loop without <code>lock(fs) do ... end</code> ended at <code>&quot;101&quot;</code> in this run: most increments read a value that another task was about to replace. (The number changes from run to run.)</p><p><code>lock(f, fs)</code> runs <code>f()</code> holding the lock that every write of <code>fs</code> takes, so the writes inside it (and a <code>batch</code>) do not wait for themselves: the lock is reentrant. A one-time invitation is the other common case: check that it exists, then consume it and record its use, in one batch:</p><pre><code class="language-julia hljs">write(fs, &quot;/invites/k7Qx2&quot;, &quot;&quot;&quot;{&quot;for&quot;: &quot;carla&quot;}&quot;&quot;&quot;)
+
+function redeem!(fs, token)
+    isvalidname(token) || return false
+    lock(fs) do
+        isfile(fs, &quot;/invites/$token&quot;) || return false
+        batch(fs) do b
+            rm(b, &quot;/invites/$token&quot;)
+            write(b, &quot;/users/carla/invited-with&quot;, token)
+        end
+        true
+    end
+end
+
+redeem!(fs, &quot;k7Qx2&quot;)                             # true
+redeem!(fs, &quot;k7Qx2&quot;)                             # false
+redeem!(fs, &quot;../users&quot;)                          # false
+read(fs, &quot;/users/carla/invited-with&quot;, String)    # &quot;k7Qx2&quot;</code></pre><p>The lock serializes the tasks of one process. It does nothing across processes, and it does not need to: only one process can write (section 11).</p><hr/><h2 id="9.-A-mount-for-large-blobs"><a class="docs-heading-anchor" href="#9.-A-mount-for-large-blobs">9. A mount for large blobs</a><a id="9.-A-mount-for-large-blobs-1"></a><a class="docs-heading-anchor-permalink" href="#9.-A-mount-for-large-blobs" title="Permalink"></a></h2><p>Photos do not compress like JSON, and you may want them in RocksDB files of their own so that compacting the small records does not rewrite them. <code>mount!</code> puts a directory on its own column family; the keyword arguments are <code>RocksDB.Options</code> for that family. The directory must not exist yet.</p><pre><code class="language-julia hljs">mount!(fs, &quot;/blobs&quot;; compression=:zstd)
+mounts(fs)                                       # [&quot;/blobs&quot;]
+readdir(fs)                                      # [&quot;blobs&quot;, &quot;users&quot;]
+(isdir(fs, &quot;/blobs&quot;), readdir(fs, &quot;/blobs&quot;))     # (true, String[])</code></pre><p>A mount point is a directory even when it is empty. Paths do not change, and a batch can write into the mount and outside it atomically:</p><pre><code class="language-julia hljs">photo = repeat(UInt8[0x00, 0x01, 0x02, 0x03], 25_000)
+batch(fs) do b
+    write(b, &quot;/blobs/ana/photo-001.bin&quot;, photo)
+    write(b, &quot;/users/ana/photos.json&quot;, &quot;&quot;&quot;[&quot;/blobs/ana/photo-001.bin&quot;]&quot;&quot;&quot;)
+end
+length(read(fs, &quot;/blobs/ana/photo-001.bin&quot;))     # 100000
+readdir(fs, &quot;/blobs/ana&quot;)                        # [&quot;photo-001.bin&quot;]
+first.(scan(fs, &quot;/&quot;))
+# [&quot;/blobs/ana/photo-001.bin&quot;, &quot;/users/ana/photos.json&quot;, &quot;/users/ana/profile.json&quot;,
+#  &quot;/users/ana/visits&quot;, &quot;/users/carla/invited-with&quot;, &quot;/users/carla/profile.json&quot;,
+#  &quot;/users/luis/notes&quot;, &quot;/users/luis/profile.json&quot;]</code></pre><p>An existing directory cannot be mounted, a mount point cannot become a file, and removing what is inside a mount leaves the mount point in place:</p><pre><code class="language-julia hljs">mount!(fs, &quot;/users&quot;)
+# ERROR: RocksFS.mount!(&quot;/users&quot;): is a directory that already exists
+write(fs, &quot;/blobs&quot;, &quot;a mount point is a directory&quot;)
+# ERROR: RocksFS.write(&quot;/blobs&quot;): is a directory
+
+rm(fs, &quot;/blobs/ana&quot;; recursive=true)
+(isdir(fs, &quot;/blobs&quot;), readdir(fs, &quot;/blobs&quot;))     # (true, String[])
+fs                                               # RocksFS.FS(&quot;/tmp/jl_slcjGi/notes&quot;, mounts: /blobs)</code></pre><p>There is no <code>unmount</code>. Plan the mounts when you design the tree; the usual place to call <code>mount!</code> is right after <code>openfs</code>, guarded by <code>&quot;/blobs&quot; in mounts(fs)</code>.</p><hr/><h2 id="10.-Closing-and-reopening"><a class="docs-heading-anchor" href="#10.-Closing-and-reopening">10. Closing and reopening</a><a id="10.-Closing-and-reopening-1"></a><a class="docs-heading-anchor-permalink" href="#10.-Closing-and-reopening" title="Permalink"></a></h2><p><code>close(fs)</code> closes the database and releases its lock. <code>openfs</code> finds the mounts again (they are the column families of the database). The do-block form closes the base when the block ends, also on an error:</p><pre><code class="language-julia hljs">close(fs)
+isopen(fs)                                       # false
+
+openfs(dir) do fs
+    (mounts(fs), readdir(fs, &quot;/users&quot;), read(fs, &quot;/users/ana/visits&quot;, String))
+end
+# ([&quot;/blobs&quot;], [&quot;ana&quot;, &quot;carla&quot;, &quot;luis&quot;], &quot;800&quot;)</code></pre><p>The compression given to <code>mount!</code> applied when the family was created. On reopening, every family gets the options passed to <code>openfs</code> (see <a href="../design/#rocksfs-limits-and-caveats">Design</a>).</p><hr/><h2 id="11.-A-read-only-reader-in-another-process"><a class="docs-heading-anchor" href="#11.-A-read-only-reader-in-another-process">11. A read-only reader in another process</a><a id="11.-A-read-only-reader-in-another-process-1"></a><a class="docs-heading-anchor-permalink" href="#11.-A-read-only-reader-in-another-process" title="Permalink"></a></h2><p>Reopen the writer, and write one more note:</p><pre><code class="language-julia hljs">fs = openfs(dir)
+write(fs, &quot;/users/ana/notes/2026-12-05.md&quot;, &quot;# Friday\nWritten before the reader opened.&quot;)</code></pre><p>Now, in a second Julia process (another terminal, with the same environment), open the same folder read-only. A read-only open does not take RocksDB&#39;s lock, so it works while the writer holds it:</p><pre><code class="language-julia hljs"># process 2
+using RocksDB, RocksDB.RocksFS
+ro = openfs(dir; readonly=true)       # dir: the same folder
+# RocksFS.FS(&quot;/tmp/jl_slcjGi/notes&quot;, read-only, mounts: /blobs)
+readdir(ro, &quot;/users/ana/notes&quot;)       # [&quot;2026-12-05.md&quot;]</code></pre><p>The reader sees the Friday note, which the writer had not flushed to disk files yet: a read-only open replays the writer&#39;s log. Back in the writer:</p><pre><code class="language-julia hljs"># process 1
+write(fs, &quot;/users/ana/notes/2026-12-06.md&quot;, &quot;# Saturday\nWritten while the reader is open.&quot;)</code></pre><p>The reader keeps the base as it was when it opened, and refuses to write. To see the new note it opens again:</p><pre><code class="language-julia hljs"># process 2
+readdir(ro, &quot;/users/ana/notes&quot;)       # [&quot;2026-12-05.md&quot;]
+write(ro, &quot;/users/ana/notes/2026-12-07.md&quot;, &quot;x&quot;)
+# ERROR: RocksFS.write(&quot;/users/ana/notes/2026-12-07.md&quot;): the file system is read-only
+close(ro)
+
+openfs(dir; readonly=true) do ro
+    readdir(ro, &quot;/users/ana/notes&quot;)
+end
+# [&quot;2026-12-05.md&quot;, &quot;2026-12-06.md&quot;]</code></pre><p>A second writer is refused by RocksDB itself while process 1 has the base open:</p><pre><code class="language-julia hljs"># process 2
+openfs(dir)
+# ERROR: RocksDBException: IO error: While lock file: /tmp/jl_slcjGi/notes/LOCK: Resource temporarily unavailable</code></pre><p>Opening a read-only handle costs a few milliseconds per open (25 ms to open, read a session and close, in the <a href="../design/#rocksfs-measurements">measurements</a>), so a reader that polls should keep its handle and reopen it when it needs fresher data. Writing from another process goes through the writer, for example through an HTTP route it serves; see the <a href="../#rocksfs-a-use-case">use case</a> on the first page.</p><hr/><h2 id="12.-Backup-and-restore"><a class="docs-heading-anchor" href="#12.-Backup-and-restore">12. Backup and restore</a><a id="12.-Backup-and-restore-1"></a><a class="docs-heading-anchor-permalink" href="#12.-Backup-and-restore" title="Permalink"></a></h2><p><code>backup(fs, backup_dir; keep=7)</code> takes a consistent backup of the whole base, every mount included, with RocksDB&#39;s <code>BackupEngine</code>, and keeps the newest <code>keep</code> backups. Backups are incremental: unchanged files are shared between them. It runs while the base is open and in use.</p><pre><code class="language-julia hljs">bkdir = joinpath(mktempdir(), &quot;notes-backups&quot;)
+backup(fs, bkdir)
+write(fs, &quot;/users/ana/notes/2026-12-07.md&quot;, &quot;# Sunday\nAfter the first backup.&quot;)    # 32
+backup(fs, bkdir; keep=7)
+rm(fs, &quot;/users/ana/notes&quot;; recursive=true)       # an accident</code></pre><p>Restoring uses Tier 2 (<code>RocksDB.BackupEngine</code>). The target folder must be new or empty; then open it with <code>openfs</code>:</p><pre><code class="language-julia hljs">restored = joinpath(mktempdir(), &quot;notes-restored&quot;)
+RocksDB.BackupEngine(bkdir) do be
+    length(RocksDB.backup_info(be))              # 2
+    RocksDB.restore_latest_backup!(be, restored)
+end
+
+openfs(restored; readonly=true) do r
+    (readdir(r, &quot;/users/ana/notes&quot;), mounts(r))
+end
+# ([&quot;2026-12-05.md&quot;, &quot;2026-12-06.md&quot;, &quot;2026-12-07.md&quot;], [&quot;/blobs&quot;])</code></pre><p>To put the restored base in place of the live one, stop the writer, move the folders, and start it again on the restored folder.</p><hr/><h2 id="13.-Compaction"><a class="docs-heading-anchor" href="#13.-Compaction">13. Compaction</a><a id="13.-Compaction-1"></a><a class="docs-heading-anchor-permalink" href="#13.-Compaction" title="Permalink"></a></h2><p>RocksDB does not rewrite its files on every change: a removal writes a marker, and the old data stays on disk until a compaction merges the files. RocksDB compacts in the background as files accumulate, but after a large removal you may want the space back now. <code>compact!(fs)</code> compacts every column family, the root&#39;s and each mount&#39;s (it is a method of RocksDB.jl&#39;s <code>compact!</code>).</p><p>Here 2,000 random blobs of 10 KB are written into the mount and then removed:</p><pre><code class="language-julia hljs">dirbytes(d) = sum(filesize(joinpath(r, f)) for (r, _, fs) in walkdir(d) for f in fs)
+
+for i in 1:2000
+    write(fs, &quot;/blobs/tmp/$(lpad(i, 4, &#39;0&#39;)).bin&quot;, rand(UInt8, 10_000))
+end
+rm(fs, &quot;/blobs/tmp&quot;; recursive=true)
+dirbytes(dir)                                    # 20285644
+
+compact!(fs)
+dirbytes(dir)                                    # 221572
+
+close(fs)</code></pre><p>The folder went from about 20 MB to 0.2 MB. A compaction holds the writer&#39;s lock and takes tens of milliseconds on a small base (see the <a href="../design/#rocksfs-measurements">measurements</a>); run it at a quiet moment, from the writer process.</p><h2 id="14.-Dump,-load-and-import"><a class="docs-heading-anchor" href="#14.-Dump,-load-and-import">14. Dump, load and import</a><a id="14.-Dump,-load-and-import-1"></a><a class="docs-heading-anchor-permalink" href="#14.-Dump,-load-and-import" title="Permalink"></a></h2><p>A dump takes a tree, or a directory of it, out of RocksDB: a folder of tar.zst parts and a <code>manifest.toml</code>, which any machine reads (<code>zstd -dc part-0000.tar.zst | tar -x</code>). <code>RocksFS.dump</code> and <code>RocksFS.load</code> are not exported (<code>Base</code> has a <code>dump</code>):</p><pre><code class="language-julia hljs">dir = mktempdir()
+fs = openfs(joinpath(dir, &quot;base&quot;))
+for i in 1:3, k in 1:2
+    write(fs, &quot;/docs/d$i/units/$k.json&quot;, &quot;{\&quot;text\&quot;: \&quot;unit $k of d$i\&quot;}&quot;)
+end
+
+m = RocksFS.dump(fs, joinpath(dir, &quot;dump&quot;); depth=2)   # /docs/&lt;d&gt; is one unit: never split
+m[&quot;files&quot;], length(m[&quot;parts&quot;])                          # (6, 1)
+readdir(joinpath(dir, &quot;dump&quot;))                          # [&quot;manifest.toml&quot;, &quot;part-0000.tar.zst&quot;]</code></pre><p>Loading makes a new base; the files go in as SST files, without batches:</p><pre><code class="language-julia hljs">copy = RocksFS.load(joinpath(dir, &quot;dump&quot;), joinpath(dir, &quot;copy&quot;))
+scan(copy) == scan(fs)                                   # true</code></pre><p><code>import!</code> replaces one directory of a running tree with a dump of it (or with the same directory of another base). It is not atomic, so import into a directory nobody reads yet:</p><pre><code class="language-julia hljs">write(fs, &quot;/docs/d2/units/1.json&quot;, &quot;{\&quot;text\&quot;: \&quot;changed\&quot;}&quot;)
+RocksFS.dump(fs, joinpath(dir, &quot;d2&quot;); path=&quot;/docs/d2&quot;)
+import!(copy, joinpath(dir, &quot;d2&quot;))                       # 2 files
+read(copy, &quot;/docs/d2/units/1.json&quot;, String)              # &quot;{\&quot;text\&quot;: \&quot;changed\&quot;}&quot;
+close(copy); close(fs)</code></pre><p>The same files always give the same parts, byte for byte, and between two dumps of a tree only the parts near what changed differ: compare the manifests to know which parts to send.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../">« RocksFS: a file system on RocksDB</a><a class="docs-footer-nextpage" href="../reference/">RocksFS reference »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 9 December 2026 15:39">Wednesday 9 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
