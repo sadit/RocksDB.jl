@@ -1419,3 +1419,214 @@ function restore_latest_backup!(be::BackupEngine, db_dir::AbstractString;
     end
     return nothing
 end
+
+# ------------------------------------------------------------------------
+# Column families on disk, range deletions, checkpoints, SST files and
+# ingestion
+# ------------------------------------------------------------------------
+
+"""
+    list_column_families(path; options=Options()) -> Vector{String}
+
+The names of the column families of the database at `path`, read from its
+files without opening it; empty when there is no database there. What
+[`opendb`](@ref) needs in `column_families` to open an existing database
+whose families are not known in advance (RocksDB refuses to open one
+without listing every family it has).
+
+```julia
+dir = mktempdir() * "/cfs"
+db = RocksDB.opendb(dir; column_families = ["default", "users"], create_missing_column_families = true)
+close(db)
+RocksDB.list_column_families(dir)   # ["default", "users"]
+```
+"""
+function list_column_families(path::AbstractString; options::Options = Options())
+    isfile(joinpath(path, "CURRENT")) || return String[]
+    n = Ref{Csize_t}(0)
+    list = checked(errptr -> Lib.rocksdb_list_column_families(options.ptr, path, n, errptr))
+    names = [unsafe_string(unsafe_load(list, i)) for i in 1:Int(n[])]
+    Lib.rocksdb_list_column_families_destroy(list, n[])
+    return names
+end
+
+"""
+    delete_range!(batch::WriteBatch, from, upto; cf=nothing)
+
+Stage the deletion of every key `k` with `from <= k < upto` (byte order) in
+`batch`: one range tombstone, whatever the number of keys, which compaction
+later turns into freed space. Keys staged in the same batch after it
+survive it.
+
+```julia
+db = RocksDB.opendb(mktempdir() * "/ranges")
+for k in ("a1", "a2", "b1"); put!(db, k, "x"); end
+wb = RocksDB.WriteBatch()
+RocksDB.delete_range!(wb, "a", "b")
+write!(db, wb)
+[String(k) for (k, _) in RocksDB.DBIterator(db)]   # ["b1"]
+close(db)
+```
+"""
+function delete_range!(batch::WriteBatch, from, upto; cf::Union{Nothing,ColumnFamily} = nothing)
+    a, b = _bytes(from), _bytes(upto)
+    GC.@preserve a b begin
+        if cf === nothing
+            Lib.rocksdb_writebatch_delete_range(batch.ptr, pointer(a), sizeof(a), pointer(b), sizeof(b))
+        else
+            Lib.rocksdb_writebatch_delete_range_cf(batch.ptr, cf.ptr, pointer(a), sizeof(a), pointer(b), sizeof(b))
+        end
+    end
+    return batch
+end
+
+"""
+    checkpoint(db::DB, dir; log_size_for_flush=0)
+
+A consistent copy of the whole database, every column family included, at
+`dir` (which must not exist), made by RocksDB: its files are hard links
+where it can (the same file system), so it is fast and costs little space.
+Open it with [`opendb`](@ref) like any database. With the default
+`log_size_for_flush = 0` the memtables are flushed first, so the copy holds
+everything written so far.
+
+```julia
+db = RocksDB.opendb(mktempdir() * "/orig")
+put!(db, "a", "1")
+copy = mktempdir() * "/copy"
+RocksDB.checkpoint(db, copy)
+close(db)
+RocksDB.opendb(copy) do c
+    String(get(c, "a"))   # "1"
+end
+```
+"""
+function checkpoint(db::DB, dir::AbstractString; log_size_for_flush::Integer = 0)
+    cp = checked(errptr -> Lib.rocksdb_checkpoint_object_create(db.ptr, errptr))
+    try
+        checked(errptr -> Lib.rocksdb_checkpoint_create(cp, dir, UInt64(log_size_for_flush), errptr))
+    finally
+        Lib.rocksdb_checkpoint_object_destroy(cp)
+    end
+    return nothing
+end
+
+"""
+    SstFileWriter(path; options=Options())
+
+Writes a sorted string table, RocksDB's on-disk file format, at `path`,
+outside any database, for [`ingest!`](@ref) to add to one whole: no
+memtable, no write-ahead log, no compaction. Keys must be added in strictly
+increasing byte order ([`put!`](@ref)); [`finish!`](@ref) completes the
+file. `options` should be the ones of the database it will go into (its
+compression, its block size); a file with no keys cannot be finished.
+
+```julia
+dir = mktempdir()
+w = RocksDB.SstFileWriter(joinpath(dir, "a.sst"))
+put!(w, "k1", "v1")
+put!(w, "k2", "v2")
+RocksDB.finish!(w)
+
+db = RocksDB.opendb(joinpath(dir, "db"))
+RocksDB.ingest!(db, [joinpath(dir, "a.sst")])
+String(get(db, "k2"))   # "v2"
+close(db)
+```
+"""
+mutable struct SstFileWriter
+    ptr::Ptr{Lib.rocksdb_sstfilewriter_t}
+    envopts::Ptr{Lib.rocksdb_envoptions_t}
+    options::Options      # kept alive while the writer uses it
+    path::String
+    entries::Int
+    bytes::Int
+
+    function SstFileWriter(path::AbstractString; options::Options = Options())
+        eo = Lib.rocksdb_envoptions_create()
+        ptr = Lib.rocksdb_sstfilewriter_create(eo, options.ptr)
+        w = new(ptr, eo, options, String(path), 0, 0)
+        finalizer(w) do x
+            if x.ptr != C_NULL
+                Lib.rocksdb_sstfilewriter_destroy(x.ptr)
+                x.ptr = Ptr{Lib.rocksdb_sstfilewriter_t}(C_NULL)
+            end
+            if x.envopts != C_NULL
+                Lib.rocksdb_envoptions_destroy(x.envopts)
+                x.envopts = Ptr{Lib.rocksdb_envoptions_t}(C_NULL)
+            end
+        end
+        try
+            checked(errptr -> Lib.rocksdb_sstfilewriter_open(ptr, w.path, errptr))
+        catch
+            finalize(w)
+            rethrow()
+        end
+        return w
+    end
+end
+
+Base.isopen(w::SstFileWriter) = w.ptr != C_NULL
+Base.close(w::SstFileWriter) = finalize(w)
+
+"""
+    put!(w::SstFileWriter, key, value)
+
+Add `key => value` to the file being written. Keys must come in strictly
+increasing byte order; RocksDB throws otherwise.
+"""
+function Base.put!(w::SstFileWriter, key, value)
+    isopen(w) || throw(ArgumentError("the SST file writer is finished or closed"))
+    k, v = _bytes(key), _bytes(value)
+    GC.@preserve k v checked(errptr -> Lib.rocksdb_sstfilewriter_put(w.ptr, pointer(k), sizeof(k), pointer(v), sizeof(v), errptr))
+    w.entries += 1
+    w.bytes += sizeof(k) + sizeof(v)
+    return w
+end
+
+"""
+    finish!(w::SstFileWriter) -> String
+
+Complete the file and release the writer; returns its path. A writer with
+no keys cannot be finished (RocksDB throws).
+"""
+function finish!(w::SstFileWriter)
+    isopen(w) || throw(ArgumentError("the SST file writer is finished or closed"))
+    try
+        checked(errptr -> Lib.rocksdb_sstfilewriter_finish(w.ptr, errptr))
+    finally
+        finalize(w)
+    end
+    return w.path
+end
+
+"""
+    ingest!(db::DB, files; cf=nothing, move_files=false)
+
+Add the SST `files` (written by [`SstFileWriter`](@ref)) to `db`, in the
+column family `cf`, atomically: they become visible together, newer than
+anything already there. Files whose key ranges do not overlap the
+database's go straight to the bottom level, without compaction. With
+`move_files = true` they are moved (hard-linked) into the database instead
+of copied, and are gone from where they were.
+"""
+function ingest!(db::DB, files::AbstractVector{<:AbstractString};
+                 cf::Union{Nothing,ColumnFamily,AbstractString} = nothing, move_files::Bool = false)
+    isempty(files) && return nothing
+    fs = String.(files)
+    opt = Lib.rocksdb_ingestexternalfileoptions_create()
+    try
+        Lib.rocksdb_ingestexternalfileoptions_set_move_files(opt, Cuchar(move_files))
+        ptrs = [Base.unsafe_convert(Ptr{Cchar}, f) for f in fs]
+        GC.@preserve fs ptrs begin
+            if cf === nothing
+                checked(errptr -> Lib.rocksdb_ingest_external_file(db.ptr, ptrs, length(ptrs), opt, errptr))
+            else
+                checked(errptr -> Lib.rocksdb_ingest_external_file_cf(db.ptr, _cf_ptr(db, cf), ptrs, length(ptrs), opt, errptr))
+            end
+        end
+    finally
+        Lib.rocksdb_ingestexternalfileoptions_destroy(opt)
+    end
+    return nothing
+end

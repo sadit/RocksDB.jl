@@ -20,7 +20,7 @@ length(::RocksDBDict)
 ## Batches
 
 ```@docs
-batch
+batch(::Any, ::RocksDBDict{K,V}) where {K,V}
 ```
 
 ## Column families as sub-namespaces

@@ -50,7 +50,7 @@ put!(::WriteBatch, ::Any, ::Any)
 delete!(::WriteBatch, ::Any)
 empty!(::WriteBatch)
 write!
-batch(::Function, ::DB)
+batch(::Any, ::DB)
 ```
 
 ## Iteration
@@ -89,7 +89,7 @@ property
 ## Compaction (`compact!`)
 
 ```@docs
-compact!
+compact!(::DB)
 ```
 
 ## Backups (`BackupEngine`)
@@ -104,4 +104,24 @@ verify_backup
 purge_old_backups!
 restore_backup!
 restore_latest_backup!
+```
+
+## Column families on disk, range deletions, checkpoints
+
+```@docs
+list_column_families
+delete_range!
+checkpoint(::DB, ::AbstractString)
+```
+
+## SST files and ingestion
+
+Sorted string tables written outside a database and added to one whole: the fast way to load
+data that is already in key order (RocksFS loads its dumps this way).
+
+```@docs
+SstFileWriter
+put!(::SstFileWriter, ::Any, ::Any)
+finish!
+ingest!
 ```

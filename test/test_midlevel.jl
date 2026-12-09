@@ -254,4 +254,69 @@
 
         close(db)
     end
+
+    @testset "list_column_families" begin
+        path = joinpath(dir, "db_cfs")
+        @test RocksDB.list_column_families(path) == String[]                 # no database there
+        db = RocksDB.opendb(path; column_families = ["default", "users", "/a/b"], create_missing_column_families = true)
+        close(db)
+        @test sort(RocksDB.list_column_families(path)) == ["/a/b", "default", "users"]
+    end
+
+    @testset "delete_range!" begin
+        RocksDB.opendb(joinpath(dir, "db_range"); column_families = ["default", "cf"], create_missing_column_families = true) do db
+            cf = db.column_families["cf"]
+            for k in ("a1", "a2", "a3", "b1")
+                put!(db, k, "x")
+                put!(db, k, "y"; cf)
+            end
+            wb = RocksDB.WriteBatch()
+            RocksDB.delete_range!(wb, "a", "b")
+            RocksDB.delete_range!(wb, "a2", "b"; cf)
+            put!(wb, "a9", "staged after the range: survives")
+            write!(db, wb)
+            @test [String(k) for (k, _) in RocksDB.DBIterator(db)] == ["a9", "b1"]
+            @test [String(k) for (k, _) in RocksDB.DBIterator(db; cf)] == ["a1", "b1"]
+        end
+    end
+
+    @testset "checkpoint" begin
+        db = RocksDB.opendb(joinpath(dir, "db_ckpt"); column_families = ["default", "cf"], create_missing_column_families = true)
+        put!(db, "a", "1")
+        put!(db, "b", "2"; cf = "cf")
+        copy = joinpath(dir, "db_ckpt_copy")
+        RocksDB.checkpoint(db, copy)
+        @test_throws RocksDBException RocksDB.checkpoint(db, copy)            # it exists
+        put!(db, "a", "after")
+        close(db)
+        c = RocksDB.opendb(copy; column_families = RocksDB.list_column_families(copy))
+        @test String(get(c, "a")) == "1" && String(get(c, "b"; cf = "cf")) == "2"
+        close(c)
+    end
+
+    @testset "SstFileWriter and ingest!" begin
+        sst = joinpath(dir, "a.sst")
+        w = RocksDB.SstFileWriter(sst)
+        for i in 1:1000
+            put!(w, "k" * lpad(i, 4, '0'), "v$i")
+        end
+        @test w.entries == 1000
+        @test_throws RocksDBException put!(w, "k0001", "out of order")
+        @test RocksDB.finish!(w) == sst && isfile(sst) && !isopen(w)
+        @test_throws ArgumentError put!(w, "z", "finished")
+        empty_w = RocksDB.SstFileWriter(joinpath(dir, "empty.sst"))
+        @test_throws RocksDBException RocksDB.finish!(empty_w)               # no keys
+        w2 = RocksDB.SstFileWriter(joinpath(dir, "b.sst"))
+        put!(w2, "x", "in the family")
+        RocksDB.finish!(w2)
+
+        db = RocksDB.opendb(joinpath(dir, "db_ingest"); column_families = ["default", "cf"], create_missing_column_families = true)
+        put!(db, "k0001", "older")
+        RocksDB.ingest!(db, [sst])                                           # copied: the file stays
+        @test isfile(sst) && String(get(db, "k0001")) == "v1" && String(get(db, "k1000")) == "v1000"
+        RocksDB.ingest!(db, [joinpath(dir, "b.sst")]; cf = "cf", move_files = true)
+        @test !isfile(joinpath(dir, "b.sst")) && String(get(db, "x"; cf = "cf")) == "in the family" && get(db, "x") === nothing
+        RocksDB.ingest!(db, String[])                                        # nothing to do
+        close(db)
+    end
 end

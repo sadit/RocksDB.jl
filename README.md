@@ -24,7 +24,10 @@ The package exposes RocksDB at three levels:
    **`RocksDB.RocksDBSnapshotView`** -- an `AbstractDict`-like facade with
    compression and cache/environment knobs surfaced directly in its
    constructor, atomic batch writes, column families as dict-like
-   sub-namespaces, and read-only point-in-time snapshot views.
+   sub-namespaces, and read-only point-in-time snapshot views; and
+   **`RocksDB.RocksFS`**, a file system of paths over one database (implicit
+   directories, atomic batches, column families as mounted directories,
+   reproducible dumps).
 
 ## Installation
 
@@ -120,6 +123,64 @@ d["k3"] = "still fine"
 Note: `length(view)` is **not** point-in-time consistent (RocksDB's
 key-count estimate has no snapshot parameter in the C API) -- only
 indexing and iteration are.
+
+### Tier 3: `RocksDB.RocksFS`, a file system of paths
+
+Keys are paths, values are the files' contents; directories are implicit, a path is a file or a
+directory (never both), and several writes and removals go together in one atomic batch.
+Column families become directories mounted on the root.
+
+```julia
+using RocksDB, RocksDB.RocksFS
+
+fs = openfs("data/accounts")
+write(fs, "/users/u1/account.json", """{"name": "Ana"}""")
+read(fs, "/users/u1/account.json", String)
+readdir(fs, "/users")                     # ["u1"]
+batch(fs) do b                            # atomic: all or nothing
+    write(b, "/users/u1/sessions/s1/session.json", "{}")
+    rm(b, "/users/u2"; recursive=true, force=true)
+end
+scan(fs, "/users/u1")                     # every file below, path => bytes, in order
+find(fs, "/users"; name="*.json")         # by name, like the shell's find
+glob(fs, "/users/*/sessions/**/*.json")   # by path pattern, like the shell's glob
+mount!(fs, "/vectors")                    # a directory on its own column family
+RocksFS.dump(fs, "dump"; depth=2)         # reproducible tar.zst parts and a manifest
+close(fs)
+```
+
+#### Why RocksFS, and not RocksDB or a directory tree?
+
+**Over RocksDB directly.** RocksDB gives sorted byte keys and leaves the layout to you; every
+application then invents its own key encoding, prefixes and indexes, and gets the same things
+wrong (a prefix scan for `doc:1` that also matches `doc:10`). RocksFS fixes one layout: paths in a
+small alphabet with `/` as the separator, so a directory is an unambiguous key range; directories
+are implicit and a path is a file or a directory, never both, checked in every batch; `readdir`
+jumps between children instead of scanning; a recursive removal is one range deletion; a directory
+can live in its own column family with its own options (`mount!`); and a tree can be listed
+(`find`, `glob`) and dumped as plain tar files. Measured on two indexes stored both ways, with
+binary keys in column families and as paths (a full-text index of about 340,000 documents, and the
+records of a vector index of about 80,000): reads cost about the same (0.1 % more on a full-text
+query that reads its posting lists from the base; 0.71 against 0.58 ms for 100 records by id), and
+so does disk (2 % more). Writing costs more, because of the checks: about 2.3 times raw RocksDB
+writes for new small files in a batch, and about the same for rewriting existing ones.
+
+**Over a directory tree.** Hundreds of thousands of small files are what file systems do worst. On
+a corpus of 346,712 JSON files (607 MB of contents), the tree took 1.8 GB on XFS and a RocksFS base
+361 MB (blocks and inodes, against zstd); unpacking it into files took 36 s, loading it into
+RocksFS 6.9 s. A file system has no transaction across files (a document and its parts can be left
+half written), no consistent view of a tree while it changes, and a 255-byte limit per name;
+RocksFS has atomic batches, snapshot reads and dumps, and no limit. A base is one folder: a
+checkpoint copies it in milliseconds, backups are incremental, and a dump is reproducible.
+
+**When not to use it.** One process writes (others open the base read-only, and see it as it was
+when they opened it); a write replaces a whole file (no append, no seek, no rename, no metadata);
+names are ASCII letters, digits, `.`, `_` and `-`; it is not a mounted file system, so `ls` and
+editors need a dump; large blobs (hundreds of MB) are better as plain files beside it; empty
+directories do not exist.
+
+The measurements were made on a two-socket Xeon server with an XFS disk, one thread, page cache
+warm. The manual has a tutorial, the reference and the design of RocksFS.
 
 ### Tier 1: escape hatch
 

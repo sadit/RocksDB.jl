@@ -29,6 +29,12 @@ makedocs(;
             "tutorials/tier1_escape_hatch.md",
             "tutorials/mixing_tiers.md",
         ],
+        "RocksFS (Tier 3)" => [
+            "rocksfs/index.md",
+            "rocksfs/tutorial.md",
+            "rocksfs/reference.md",
+            "rocksfs/design.md",
+        ],
         "API Reference" => [
             "Tier 2" => "reference/tier2.md",
             "Tier 3" => "reference/tier3.md",

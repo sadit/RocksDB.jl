@@ -107,8 +107,9 @@ update this note.
    `include/rocksdb/c.h` at the pinned commit -- one ccall wrapper per C
    function (~1049 of them), `CEnum`-based enums. Not re-exported at the
    top `RocksDB` module level on purpose: it's the escape hatch for
-   "anything the C API can do" (transactions, backup engine, checkpoints,
-   comparators/compaction filters via callbacks, SST file writer, etc.),
+   "anything the C API can do" (transactions, flush, comparators/compaction
+   filters via callbacks, etc.; the backup engine, checkpoints and the SST
+   file writer used to be here and are Tier 2 now),
    accessed explicitly as `RocksDB.LibRocksDB.rocksdb_open(...)`.
 
    To regenerate after a RocksDB version bump: update the commit SHA in
@@ -279,6 +280,36 @@ update this note.
    expiry now" illustration -- both now use `compact!` instead. No new
    struct beyond the function itself.
 
+## Tier 3: `RocksDB.RocksFS` (added 2026-12-09)
+
+A file system of paths over one database, moved here from the separate
+RocksFS.jl package (which is retired) as a submodule: `src/rocksfs/`
+(`RocksFS.jl` the core, `dump.jl` dumps/load/import, `zstd.jl` libzstd
+streams). Users write `using RocksDB, RocksDB.RocksFS`. Decisions:
+
+- **Methods, not new functions**, for names Tier 2/3 already export:
+  `batch`, `compact!` and `checkpoint` are methods of `RocksDB.batch`,
+  `RocksDB.compact!` and `RocksDB.checkpoint` on `FS` (the submodule does
+  `import ..RocksDB: batch, compact!, checkpoint`), so `using RocksDB,
+  RocksDB.RocksFS` brings no ambiguity. `RocksFS.dump` and `RocksFS.load`
+  are not exported (`Base.dump`, and `load` is too generic).
+- **Only Tier 2 underneath.** The generic pieces RocksFS needed went into
+  Tier 2 rather than being called from Tier 1 inside RocksFS:
+  `list_column_families`, `delete_range!`, `checkpoint`, `SstFileWriter`
+  (+ `put!`, `finish!`) and `ingest!`.
+- **No new non-stdlib dependency.** Dumps compress with libzstd from
+  `Zstd_jll` (already a dependency of `RocksDB_jll`) through `ccall`
+  (`ZstdWriter`/`ZstdReader`, streaming `IO`s); the manifest is TOML
+  (stdlib); SHA and CRC32c are stdlib. An earlier version in RocksFS.jl
+  used CodecZstd and JSON; the user chose TOML and Zstd_jll when merging.
+  Zstd_jll made the dump about 30 % faster than CodecZstd (7.9 against
+  11.3 s on 346,712 files).
+- **Tests** in `test/test_rocksfs.jl` (the old RocksFS suite, `Tar` from
+  the stdlib as a test-only extra, to check that parts are standard tar).
+- **Docs**: `docs/src/rocksfs/` (home, tutorial, reference, design),
+  converted from the old Quarto manual; the internals' docstrings are on
+  the design page so that `checkdocs=:all` passes.
+
 ## Suggested follow-ups (not yet implemented)
 
 - `ColumnFamily` handles (`src/midlevel.jl`) are never destroyed --
@@ -335,8 +366,8 @@ pages, in nav order: getting started, compression, iteration, batches,
 column families, TTL databases, compaction, snapshots, backups, a
 dedicated "Tier 1 Escape Hatch" page (Tier 1 <-> Tier 2, using `BackupEngine` as the
 "here's what moving something out of Tier 1 buys you" example and
-RocksDB checkpoints -- still unwrapped -- as the live drop-to-Tier-1
-example), then a dedicated "mixing Tier 2 and Tier 3" page covering
+a flush -- still unwrapped -- as the live drop-to-Tier-1 example;
+checkpoints were that example until they joined Tier 2 on 2026-12-09), then a dedicated "mixing Tier 2 and Tier 3" page covering
 drop-down/lift-up/combined patterns -- the user asked for this discussion
 "above all else") ->
 `reference/tier2.md` and `reference/tier3.md` (curated `@docs` blocks

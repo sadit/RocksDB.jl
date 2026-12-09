@@ -1,20 +1,29 @@
 name = "RocksDB"
 uuid = "ed16a602-456b-4bce-8851-d9cfcf778d34"
+version = "1.1.0"
 authors = ["Eric S. Tellez <donsadit@gmail.com>"]
-version = "1.0.0"
 
 [deps]
 CEnum = "fa961155-64e5-5f13-b03f-caf6b980ea82"
+CRC32c = "8bf52ea8-c179-5cab-976a-9e18b702a9bc"
 RocksDB_jll = "929051ad-fb88-5b66-b23d-0e6143a08ed8"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+Zstd_jll = "3161d3a3-bdf6-5164-811a-617609db77b4"
 
 [compat]
 CEnum = "0.5"
+CRC32c = "1"
 RocksDB_jll = "11.1"
+SHA = "0.7, 1"
+TOML = "1"
+Zstd_jll = "1.5"
 julia = "1.10"
 
 [extras]
+Tar = "a4e569a6-e804-4fa4-b0f3-eef7a1d5b13e"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test"]
+test = ["Tar", "Test"]
