@@ -19,15 +19,18 @@ it.
 application then invents its own key encoding, prefixes and indexes, and gets the same things
 wrong (a prefix scan for `doc:1` that also matches `doc:10`). RocksFS fixes one layout: paths in a
 small alphabet with `/` as the separator, so a directory is an unambiguous key range; directories
-are implicit and a path is a file or a directory, never both, checked in every batch; `readdir`
-jumps between children instead of scanning; a recursive removal is one range deletion; a directory
+are implicit, and a name says whether it is a file or a directory, so a path is never both;
+`readdir` jumps between children instead of scanning; a recursive removal is one range deletion; a directory
 can live in its own column family with its own options (`mount!`); and a tree can be listed
 (`find`, `glob`) and dumped as plain tar files. Measured on two indexes stored both ways, with
 binary keys in column families and as paths (a full-text index of about 340,000 documents, and the
 records of a vector index of about 80,000): reads cost about the same (0.1 % more on a full-text
 query that reads its posting lists from the base; 0.71 against 0.58 ms for 100 records by id), and
-so does disk (2 % more). Writing costs more, because of the checks: about 2.3 times raw RocksDB
-writes for new small files in a batch, and about the same for rewriting existing ones.
+so does disk (2 % more). Those two indexes were measured on 2026-12-09, with version 1.1. A write
+reads nothing since 1.2, so a batch costs what the same keys cost in a RocksDB batch: measured on
+2026-12-10, 1,000 new records with a lookup entry each (2,000 new files) took 4.9 ms in a RocksFS
+batch and 5.6 ms as a raw `WriteBatch` of the same keys (median of 20 batches, on a base of 80,000
+such records; the difference is within the noise of the run).
 
 **Over a directory tree.** Hundreds of thousands of small files are what file systems do worst. On
 a corpus of 346,712 JSON files (607 MB of contents), the tree took 1.8 GB on XFS and a RocksFS base
@@ -38,8 +41,9 @@ RocksFS has atomic batches, snapshot reads and dumps, and no limit. A base is on
 checkpoint copies it in milliseconds, backups are incremental, and a dump is reproducible.
 
 **When not to use it.** One process writes (others open the base read-only, and see it as it was
-when they opened it); a write replaces a whole file (no append, no seek, no rename, no metadata);
-names are ASCII letters, digits, `.`, `_` and `-`; it is not a mounted file system, so `ls` and
+when they opened it); a write replaces a whole file (no append, no seek, no metadata); names are
+ASCII letters, digits, `.`, `_` and `-`, a file name has an extension and a directory name has no
+dot; it is not a mounted file system, so `ls` and
 editors need a dump; large blobs (hundreds of MB) are better as plain files beside it; empty
 directories do not exist.
 
@@ -82,20 +86,20 @@ the bound is exclusive: a sibling named `/a0` is not in the range.
 ### Byte order and neighbours
 
 `-` (0x2d) and `.` (0x2e) sort before `/`. The keys of a directory `/a` are contiguous, but the
-files `/a-b/x` and `/a.c` sort *between* `/a` and `/a/…`:
+files `/a-b/x.txt` and `/a.txt` sort *before* them:
 
 ```
-/a-b/x
-/a.c
-/a/x
-/a/y/z
-/b
+/a-b/x.txt
+/a.txt
+/a/x.txt
+/a/y/z.txt
+/b.txt
 ```
 
 Nothing relies on the neighbours of a prefix: every walk starts with a seek to the prefix and
 stops at the first key without it, and every range deletion uses the exact bounds above. The one
 visible effect is ordering: `scan` returns paths in this key order, while `readdir` sorts its
-names as strings (`a`, `a-b`, `a.c`).
+names as strings (`a`, `a-b`, `a.txt`).
 
 ---
 
@@ -103,7 +107,15 @@ names as strings (`a`, `a-b`, `a.c`).
 
 A file read is a point lookup (`get`) in the family that owns the path. `isdir` seeks to the
 directory's prefix and looks at one key: if it starts with the prefix, the directory exists. Mount
-points answer from the list of mounts without touching RocksDB.
+points answer from the list of mounts without touching RocksDB. `isfile` of the path of a
+directory and `isdir` of the path of a file answer `false` from the text of the path.
+
+A seek is not free of what is beside the prefix. RocksDB positions an iterator in each of its
+files, and in each one it reads the block of the next key, also when that key is past the prefix.
+A value of megabytes is a block of megabytes. A directory of small files that sits beside large
+values in the same column family therefore pays for them on every walk of a prefix (`isdir`,
+`readdir`, `filepaths`, a removal without `force`). Keep large values in a
+[mount point](@ref rocksfs-mounts).
 
 ### [`readdir` by seeking](@id rocksfs-readdir-by-seeking)
 
@@ -142,56 +154,83 @@ two. The space comes back when compaction rewrites the files that hold the remov
 Mount points are not keys, so they survive: after a recursive removal they are empty
 directories, and their ancestors remain directories.
 
-### Batches and their checks
+### [Names that say their kind](@id rocksfs-names)
+
+A file system must not hold a file `/a` and a file `/a/b`: the first makes `/a` a file and the
+second makes it a directory, and a dump of the tree could not be unpacked into real files. There
+are two ways to keep that from happening.
+
+**Version 1.1 checked every write against the base.** Any name could be a file or a directory, so
+a write of `/a/b` read whether `/a` was a file (a point lookup for each directory above it), and
+whether `/a/b` was a directory (a seek to `/a/b/`). The checks also had to see the earlier
+operations of the same batch, which needed a model of the batch in memory. Measured on
+2026-12-09, a new small file in a batch cost about 2.3 times a raw RocksDB write.
+
+The seek was the larger problem. Measured on 2026-12-10 on a full-text index built in blocks of
+10,000 documents, where each block writes 20,000 new small files (a record and a lookup entry for
+each document) in one batch:
+
+| layout and check | time of a block |
+|:--|:--|
+| posting lists and document vectors, values of megabytes, in the column family of the small files; the check of 1.1 | 36 to 140 s, after the fourth block |
+| the same values in mount points; the check of 1.1 | 2.6 to 3.0 s |
+| the same writes without any check | 2.3 to 2.6 s |
+
+The first four blocks took about 3 s each in every layout. A profile of a slow block had 93 % of
+its samples in the seek of the check: the check of a new file seeks to its path, and the seek
+reads the block of the next key in each file of the column family (see "Reading" above). With the
+large values elsewhere the seek reads small blocks.
+
+**Since version 1.2 a name says its kind.** A file name ends with a dot and an extension; a
+directory name has no dot. The path of a file has directory names and, last, a file name. Then
+`/a` and `/a/b` cannot both be files: `/a` is not the path of a file, and in `/a.txt/b.txt` a
+file name is used as a directory, which is not a path at all. The rule holds by the text of the
+paths, for every base that only RocksFS 1.2 wrote, and a write reads nothing. Files such as
+`profile.json` and `001.json` under directories such as `users` and `ana` already follow it.
+
+The extension has at most 16 characters so that a dot inside an identifier is less often taken
+for one, and the limit is not needed for the rule itself. The cost of the rule is in the names: a
+file needs an extension (`README.md`, an empty marker `0001.id`), and an identifier with dots
+cannot name a directory until its dots are mapped to another character.
+
+A base written by 1.1 can break the rule. `openfs` does not walk the base to find out;
+`invalidpaths` does, and `mv` renames (see the [reference](@ref rocksfs-invalidpaths)).
+
+### Batches
 
 Every write goes through one function, `apply!`, whether it comes from `write(fs, …)`,
-`rm(fs, …)` or a `batch`. It takes the writer's lock, checks the staged operations in order, adds
-each to a RocksDB `WriteBatch`, and writes the batch once (`RocksDB.write!`), which RocksDB
-applies atomically, across column families, through its log.
+`rm(fs, …)` or a `batch`. It takes the writer's lock, adds the staged operations, in order, to a
+RocksDB `WriteBatch`, and writes the batch once (`RocksDB.write!`), which RocksDB applies
+atomically, across column families, through its log. A write is a `put`. A removal of a file is a
+`delete`. A removal of a directory is range deletions. The `WriteBatch` keeps the order of its
+operations, so a write staged after a range deletion survives it, which is what "empty `/x`, then
+write `/x/new.json`" needs.
 
-The checks enforce the file-or-directory rule, and they must see the effect of the earlier
-operations of the same batch, which are not yet in the base. An *overlay* records that effect:
+The text of each path was checked when the operation was staged. One thing is left to check when
+the batch is applied: a removal without `force` is an error when its path is not there, and "not
+there" counts the operations before it in the same batch, which are not in the base yet. Only a
+batch that has such a removal keeps a record of what it did (`Staged`):
 
 - `files`: path → whether the batch has left a file there (`true` after a write, `false` after a
   removal);
-- `below`: directory → how many files the batch has written under it and not removed (a write of
-  a new path adds one to each of its directories, the removal of such a file takes it back);
 - `cleared`: the directory prefixes the batch has removed recursively.
 
-With it, two questions are answered for any path:
+With it, *is this file there?* is the entry of `files` if there is one, `false` if a cleared
+prefix covers the path, and a lookup in the base otherwise. *Is this directory there?* is `true`
+for the root, mount points and their ancestors, `true` if the batch left a file under it, `false`
+if a cleared prefix covers it, and otherwise a walk of the base keys under it until one is found
+that the batch has not removed.
 
-- *Is it a file?* The overlay's entry if there is one; otherwise `false` if a cleared prefix
-  covers it; otherwise a lookup in the base.
-- *Is it a directory?* `true` for the root, mount points and ancestors of mount points; `true` if
-  `below` counts a file under it; `false` if a cleared prefix covers it; `false` if it is a file
-  of the base (a path is never both); otherwise walk the base keys under it until one is found
-  that the batch has not removed (usually the first one).
-
-The base does not change while a batch is checked (the writer's lock is held), so what is learned
-about it is kept for the rest of the batch: whether a path is a file there, and which directories
-have nothing under them there. The walks reuse one iterator per column family. A write therefore
-costs about the same whatever the size of its batch. Before 2026-12-09 each write looked through
-every file the batch had written so far and opened an iterator of its own: measured on the records of an
-index stored as paths, 1,000 new records with an entry each in a lookup directory took 95 ms
-against 11 ms written without checks, and now 26–29 ms; 1,000 documents added to a full-text index
-(12,000 writes, 11,000 of them rewriting posting lists) took 4.6 times as long as without checks,
-and now about the same.
-
-A write fails if the path is a directory or one of its ancestors is a file; a removal fails if
-the path is neither (without `force`) or is a directory (without `recursive`). After a removal
-the overlay marks the paths it covered as gone, so a later write to the same name passes. The
-`WriteBatch` keeps the order of its operations, so a write staged after a range deletion survives
-it, which is what "remove `/x`, then write `/x/new`" needs.
-
-If a check fails, `apply!` throws before `write!` and the `WriteBatch` is dropped: nothing was
-written. If the user's block throws, `apply!` is never called.
+A batch without such a removal keeps no record and reads nothing. If a removal finds nothing,
+`apply!` throws before `write!` and the `WriteBatch` is dropped: nothing was written. If the
+user's block throws, `apply!` is never called.
 
 ### The writer lock
 
-Writes are a read (the checks) followed by a write, so two tasks writing at once could each pass
-its checks and together break the rule (one writes `/a`, the other `/a/b`). Each `FS` therefore
-holds a `ReentrantLock`, taken by `apply!`, `mount!` and `compact!`. Reads do not take it: RocksDB
-reads are thread-safe and see each write batch whole.
+Each `FS` holds a `ReentrantLock`, taken by `apply!`, `mv`, `mount!`, `compact!` and the ingest of
+`load` and `import!`. It makes the read and the write of a removal without `force`, and of `mv`,
+one step for the other tasks of the process. Reads do not take it: RocksDB reads are thread-safe
+and see each write batch whole.
 
 `lock(f, fs)` exposes the same lock, so that application code can make a read-check-write
 sequence atomic with respect to the other writes of the process. Being reentrant, it lets the
@@ -211,17 +250,21 @@ point needs:
 
 - `mount!(fs, "/blobs"; options...)` creates the family `/blobs` with those options.
 - `openfs` lists the families of the database (`rocksdb_list_column_families`) and opens all of
-  them. Every family other than `default` must be named by a valid path, so a RocksDB base made
-  by something else is refused.
+  them. Every family other than `default` must be named by the path of a directory, so a RocksDB
+  base made by something else is refused.
 - To find where a path lives, RocksFS checks the mounts from the longest to the shortest, so a
   mount inside another mount takes the paths under it.
 - A write batch can hold operations on several families of one database and is still applied
   atomically, so batches span mounts at no extra cost.
 - Compaction, backups and the lock cover all families at once.
 
-A typical use is large or incompressible values (images, vectors) kept apart from small JSON
-records, so that compaction of the records does not rewrite the blobs, and each gets the
-compression that suits it.
+A typical use is large or incompressible values (images, vectors, lists of megabytes) kept apart
+from small JSON records. Compaction of the records then does not rewrite the blobs, each gets the
+compression that suits it, and a walk of a directory of small files does not read the blocks of
+the large values (see "Reading" above, and the measurement in
+[Names that say their kind](@ref rocksfs-names): 36 to 140 s against 2.6 to 3.0 s for a block of
+writes, when every new file was checked with a seek). Since 1.2 a write does not seek, and the
+walks still do.
 
 ---
 
@@ -245,9 +288,9 @@ fastest to unpack and to take one file from.
   CRC-32C of its path. A change moves at most the cuts near it.
 - **Loading.** The paths come in order, so they go straight into SST files (one run per column
   family, a new file every 256 MB) that RocksDB ingests whole: no memtable, no log, no compaction.
-  Before writing, each path is checked as a batch would check it; the file-or-directory rule needs
-  only a stack of the files that are a textual prefix of the last path, because in sorted order
-  everything under `/a/` comes after `/a` with only names like `/a-b` or `/a.c` between them.
+  Before writing, each path is checked by its text: it is the path of a file, and it comes after
+  the path before it. A dump or a base written by 1.1 can hold a path that is not the path of a
+  file; the load stops at the first one and names it.
 - **Importing** a directory into a running tree is the same, after one range deletion of what the
   directory held (and of the mounts below it). The deletion and the ingest are two steps, so a
   reader can see the directory empty in between: an import is meant for a directory not yet in use.
@@ -307,14 +350,20 @@ neither RocksDB.jl's high-level API nor RocksFS wraps them yet.
 - **Empty directories do not exist.** There is no `mkdir`, and removing the last file of a
   directory removes the directory. The root and mount points are the exceptions. Write a small
   marker file to keep a directory.
-- **No partial writes.** A write replaces the whole value; there is no append, no seek and no
-  rename. Large files that change in parts should be split into several files (one per step, one
-  per chunk), and a rename is a read plus a batch with a write and a removal.
+- **No partial writes.** A write replaces the whole value; there is no append and no seek. Large
+  files that change in parts should be split into several files (one per step, one per chunk).
+  `mv` renames one file (a read, and a batch with a write and a removal); a directory is renamed
+  file by file.
 - **No metadata.** There are no sizes, timestamps or permissions; store them in the contents if
   you need them.
 - **`scan` loads everything** under its directory into memory; `eachfile` goes one file at a time.
 - **No unmount.** A mount point stays a directory for the life of the base.
-- **Paths are restricted** to a small ASCII alphabet (see the [reference](@ref rocksfs-paths)).
+- **Paths are restricted** to a small ASCII alphabet, a file name has an extension, and a
+  directory name has no dot (see the [reference](@ref rocksfs-paths)).
+- **Large values beside small files slow the walks.** A seek reads the block of the next key in
+  each file of the column family. Mount the directories of large values.
+- **A base written by 1.1** can hold paths that 1.2 does not accept. They are found with
+  `invalidpaths` and renamed with `mv`; a mount point whose name has a dot cannot be renamed.
 - **A closed handle** gives an `FSError` on every operation: RocksDB itself would crash the process
   (see the [reference](@ref rocksfs-close-isopen)).
 - **Backups come from the writer.** A read-only handle refuses: its backup would miss what the
@@ -362,7 +411,10 @@ The conclusion for running RocksFS:
 What the functions above are made of, for whoever works on RocksFS itself. None is exported.
 
 ```@docs
+pathkind
 checkpath
+checkfile
+checkdir
 parent
 ancestors
 dirprefix
@@ -373,12 +425,13 @@ fullpath
 eachkey
 checkopen
 hasmountbelow
+dirthere
 globpattern
 globpart
 haswild
-Overlay
-count_below!
-dir_exists
+Staged
+file_staged
+dir_staged
 stage!
 apply!
 tar_octal!

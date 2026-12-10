@@ -8,7 +8,8 @@ CurrentModule = RocksDB.RocksFS
 RocksFS, Tier 3 of RocksDB.jl, stores a tree of files in one RocksDB database.
 A file is a key, such as `/users/ana/profile.json`, and its contents are the value: bytes, which
 are JSON most of the time but can be anything (text, an image, a raw vector). Directories are not
-stored; they are the prefixes of the keys.
+stored; they are the prefixes of the keys. The name of a file ends with a dot and an extension, and
+the name of a directory has no dot, so a path says by its text which of the two it is.
 
 It is a small layer over Tier 2 (`DB`, `WriteBatch`, `DBIterator`, `Snapshot`, ...). It gives a
 program the operations of a file system (`write`, `read`, `readdir`, `rm`, `isdir`, ...) with
@@ -66,24 +67,27 @@ The [tutorial](@ref rocksfs-tutorial) goes through every operation with outputs 
 
 ## [Mental model](@id rocksfs-mental-model)
 
-**Paths.** A path is text. It starts with `/` and does not end with one, and each component is one
-or more characters among letters, digits, `.`, `_` and `-`, of any length (and not `.` or `..`). There is no
-escaping and no Unicode: whatever a visitor types (a name, a title) must not reach a path
-unchecked, and `isvalidname` checks one component. An identifier made by the program (`u1`,
-`2026-12-01.md`, a random token) fits the alphabet.
+**Paths.** A path is text. It starts with `/` and does not end with one, and each name between
+slashes has letters, digits, `.`, `_` and `-`, of any length. There is no escaping and no Unicode:
+whatever a visitor types (a name, a title) must not reach a path unchecked. An identifier made by
+the program (`u1`, `2026-12-01`, a random token) fits the alphabet.
+
+**A name says what it is.** The name of a file is a stem, a dot and an extension of 1 to 16
+letters or digits: `profile.json`, `001.json`, `2026-12-01.md`, `v.f32`. The name of a directory
+has no dot: `users`, `ana`, `s1`. In a path, every name but the last is a directory name. So a
+path is the path of a file or of a directory by its text alone, never both, and RocksFS reads
+nothing from the base to keep that true. `isfilename` and `isdirname` check one name. A file needs an extension (`README.md`, not `README`), and an identifier with dots
+(`v1.2`) cannot name a directory: map it to one without (`v1_2`).
 
 **Implicit directories.** Only files are stored. A directory exists while some file lives under
-it, as in git: write `/a/b/c` and `/a` and `/a/b` are directories; remove `/a/b/c` and they are
-gone. There is no `mkdir` and there are no empty directories (the root and mount points are the
-exceptions: they always exist).
+it, as in git: write `/a/b/c.txt` and `/a` and `/a/b` are directories; remove `/a/b/c.txt` and
+they are gone. There is no `mkdir` and there are no empty directories (the root and mount points
+are the exceptions: they always exist).
 
-**A path is a file or a directory, never both.** Writing `/a/b` fails while `/a/b/c` exists, and
-writing `/a/b/c` fails while `/a/b` is a file. RocksFS checks this on every write.
-
-**Batches.** `batch(fs) do b ... end` stages writes and removals on `b` and applies them in one
-RocksDB write batch. Each staged operation is checked against the base *and the operations before
-it in the batch*, so "remove the directory `/x`, then write the file `/x`" is a valid batch. If a
-check fails or the block throws, nothing is written. A single `write(fs, ...)` or
+**Batches.** `batch(fs) do b ... end` stages writes and removals on `b` and applies them, in
+order, in one RocksDB write batch. A write staged after a recursive removal survives it, so
+"empty the directory `/x`, then write `/x/new.json`" is a valid batch. If the block throws, or a
+removal without `force` finds nothing to remove, nothing is written. A single `write(fs, ...)` or
 `rm(fs, ...)` is a batch of one.
 
 **Mount points.** `mount!(fs, "/blobs")` puts the directory `/blobs` on its own RocksDB column
@@ -96,6 +100,40 @@ counter, a token used once). Other processes can open the same base read-only, a
 as it was when they opened it.
 
 The [design page](@ref rocksfs-design) explains how each of these maps onto RocksDB, and what it costs.
+
+---
+
+## [Incompatible changes in 1.2.0](@id rocksfs-incompatible-1-2)
+
+RocksDB.jl 1.2.0 (2026-12-10) changes what a name can be. In 1.1, any name could be a file or a
+directory, and every write read the base to check that a path was not both. In 1.2, the name
+says which it is, and no write reads the base. A program written for 1.1 changes this:
+
+- **Every file has an extension.** `write(fs, "/users/ana/visits", …)` is an error: use
+  `/users/ana/visits.txt`. The extension has 1 to 16 letters or digits.
+- **No directory has a dot.** `/v1.2/notes.md` is an error: use `/v1_2/notes.md`. A mount point is
+  a directory, so its name has no dot either.
+- **`isvalidname`** is `false` for a name with a dot that is not a file name (`v1.`, `.keep`,
+  `a.b_c`). `isfilename` and `isdirname` are new, and they check one kind of name each.
+- **A function takes a path of its kind.** `read`, `get` and `write` take the path of a file.
+  `readdir`, `scan`, `mount!`, and the `path` of `RocksFS.dump` and `import!` take the path of a
+  directory. `rm` of the path of a directory needs `recursive=true`, also with `force` and when
+  the directory is not there. `isfile` of the path of a directory, and `isdir` of the path of a
+  file, are `false`.
+- **Errors that no longer exist.** A write never fails with "is a directory" or "… is a file"
+  after reading the base: a path of the wrong kind fails by its text, when it is given. `get` of
+  the path of a directory throws, where it returned the default.
+- **`mv(fs, src, dst)`** is new: it moves a file in one atomic write.
+- **A base written by 1.1.** `openfs` opens it, and does not look at its paths. A file whose path
+  breaks the rules cannot be read or written by that path. `invalidpaths(fs)` lists such paths,
+  and `mv` gives each one a valid path, because it takes its source as it is stored. A mount point
+  whose name has a dot cannot be renamed, and `openfs` refuses a base that has one: with 1.1, write
+  its files into a new base whose mount points have no dot.
+- **A dump written by 1.1.** `RocksFS.load` and `import!` refuse a dump or a base that holds a
+  path that breaks the rules, and the error names the first such path. Rename in the base, and
+  dump it again.
+
+The [design page](@ref rocksfs-names) has the reason and its measurement.
 
 ---
 

@@ -5,16 +5,19 @@ A file system emulated on RocksDB: keys are paths, values are the files' content
 of one; contents are bytes (JSON most of the time, but anything: text, raw vectors).
 
 - **Paths** are text: `/users/u01/account.json`. They start with `/`, never end with one, and every component uses a
-  fixed alphabet (letters, digits, `.`, `_`, `-`; not `.` or `..`), so nothing a visitor types reaches a path raw.
-- **Directories are implicit**: a directory exists while some file lives under it (as in git), and a path is either a
-  file or a directory, never both. Since RocksDB keeps keys sorted, a directory is a key prefix: `readdir` walks the
-  prefix jumping from one child to the next with a `seek`, and `rm(…; recursive=true)` is one range deletion.
+  fixed alphabet (letters, digits, `.`, `_`, `-`), so nothing a visitor types reaches a path raw.
+- **A name says what it is**: a file name is a stem, a dot and an extension of 1 to 16 letters or digits
+  (`account.json`, `001.json`, `v.f32`); a directory name has no dot (`users`, `u01`). So a path is the path of a file
+  or of a directory by its text alone, never both, and no write has to read the base to keep it that way.
+- **Directories are implicit**: a directory exists while some file lives under it (as in git). Since RocksDB keeps
+  keys sorted, a directory is a key prefix: `readdir` walks the prefix jumping from one child to the next with a
+  `seek`, and `rm(…; recursive=true)` is one range deletion.
 - **Batches**: several `write` and `rm` go together in one atomic RocksDB write batch (`batch(fs) do b … end`); all of
-  them are applied or none is.
+  them are applied or none is. A write reads nothing.
 - **Mount points**: a directory can be mounted on its own column family (`mount!`), for instance to give vectors
   another compression. Inside its family the keys are relative to the mount point. Batches span mounts atomically.
-- **One writer**: RocksDB lets one process write; in it, writes are serialized by a lock (the checks that a path is not
-  both a file and a directory are done under it). Another process can open the same base read-only.
+- **One writer**: RocksDB lets one process write; in it, writes are serialized by a lock. Another process can open
+  the same base read-only.
 - **Dumps**: `RocksFS.dump` writes a tree, or a directory of it, as tar.zst parts and a manifest (reproducible);
   `RocksFS.load` makes a new base from one and `import!` replaces a directory of a running tree with one, both by
   ingesting SST files; `checkpoint` copies a whole base inside the machine.
@@ -29,8 +32,9 @@ import ..RocksDB
 import ..RocksDB: batch, compact!, checkpoint
 import SHA, CRC32c, TOML, Zstd_jll
 
-export FS, FSError, openfs, isvalidname, batch, scan, filepaths, find, glob, mount!, mounts, backup, compact!,
-       eachfile, import!, checkpoint                 # `dump` and `load` are not exported: call them RocksFS.dump, RocksFS.load
+export FS, FSError, openfs, isvalidname, isfilename, isdirname, batch, scan, filepaths, find, glob, mount!, mounts,
+       backup, compact!, eachfile, import!, checkpoint, invalidpaths
+                                                     # `dump` and `load` are not exported: call them RocksFS.dump, RocksFS.load
 
 """
     FSError(op, path, msg)
@@ -44,26 +48,79 @@ struct FSError <: Exception
 end
 Base.showerror(io::IO, e::FSError) = print(io, "RocksFS.", e.op, "(", repr(e.path), "): ", e.msg)
 
-const NAME = r"^[A-Za-z0-9._-]+\z"                  # \z, not $: `$` also matches before a final newline. No length cap: a
-                                                    # name may be as long as an identifier is (2026-12-09)
+# \z, not $: `$` also matches before a final newline. No length cap on a name: it may be as long as an identifier is
+# (2026-12-09). The extension has a cap, so that a dot inside an identifier is not taken for one by accident.
+const FILENAME = r"^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,16}\z"
+const DIRNAME = r"^[A-Za-z0-9_-]+\z"
+
+"""
+    isfilename(name) -> Bool
+
+Whether `name` can be the name of a file: a stem of one or more letters, digits, `.`, `_` and `-`, a dot, and an
+extension of 1 to 16 letters or digits (`account.json`, `001.json`, `a.b.txt`, `v.f32`).
+"""
+isfilename(name::AbstractString) = occursin(FILENAME, name)
+
+"""
+    isdirname(name) -> Bool
+
+Whether `name` can be the name of a directory: one or more letters, digits, `_` and `-`, without a dot (`users`,
+`u_01-JE`).
+"""
+isdirname(name::AbstractString) = occursin(DIRNAME, name)
 
 """
     isvalidname(name) -> Bool
 
-Whether `name` can be one component of a path: one or more of letters, digits, `.`, `_` and `-`, and not `.` or `..`.
+Whether `name` can be one component of a path: the name of a file ([`isfilename`](@ref)) or of a directory
+([`isdirname`](@ref)). A name with a dot that is not a file name (`v1.`, `.json`, `a.b_c`, `.`, `..`) is not valid.
 """
-isvalidname(name::AbstractString) = occursin(NAME, name) && name != "." && name != ".."
+isvalidname(name::AbstractString) = isfilename(name) || isdirname(name)
 
-"The path as a `String`, after checking its form; throws `FSError(op, …)` otherwise."
-function checkpath(path::AbstractString, op::Symbol)
+const NAMES_HELP = "a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension " *
+                   "of 1 to 16 letters or digits"
+
+"""
+The path as a `String`, after checking its form, and whether it is the path of a file (`true`) or of a directory
+(`false`); throws `FSError(op, …)` when it is neither. Every component but the last is a directory name; the last is
+a file name or a directory name. `/` is a directory.
+"""
+function pathkind(path::AbstractString, op::Symbol)
     p = String(path)
-    p == "/" && return p
+    p == "/" && return (p, false)
     startswith(p, "/") && !endswith(p, "/") ||
         throw(FSError(op, p, "a path starts with '/' and does not end with one"))
+    isfile_ = false
+    nbytes = ncodeunits(p)
     for c in eachsplit(SubString(p, 2), '/')
-        isvalidname(c) || throw(FSError(op, p, "invalid component $(repr(String(c))): " *
-                                                "letters, digits, '.', '_' and '-' only, and not '.' or '..'"))
+        if isdirname(c)
+            continue
+        elseif isfilename(c)
+            c.offset + c.ncodeunits == nbytes ||
+                throw(FSError(op, p, "$(repr(String(c))) is the name of a file (it has an extension), and it is used " *
+                                     "as a directory"))
+            isfile_ = true
+        else
+            throw(FSError(op, p, "invalid name $(repr(String(c))): " * NAMES_HELP))
+        end
     end
+    (p, isfile_)
+end
+
+"The path as a `String`, after checking that it is the path of a file or of a directory; throws `FSError(op, …)` otherwise."
+checkpath(path::AbstractString, op::Symbol) = pathkind(path, op)[1]
+
+"The path as a `String`, after checking that it is the path of a file; throws `FSError(op, …)` otherwise."
+function checkfile(path::AbstractString, op::Symbol)
+    p, isfile_ = pathkind(path, op)
+    isfile_ || throw(FSError(op, p, "is the path of a directory: the name of a file ends with a dot and an extension"))
+    p
+end
+
+"The path as a `String`, after checking that it is the path of a directory; throws `FSError(op, …)` otherwise."
+function checkdir(path::AbstractString, op::Symbol)
+    p, isfile_ = pathkind(path, op)
+    isfile_ && throw(FSError(op, p, "is the path of a file (its name has an extension), not of a directory"))
     p
 end
 
@@ -114,8 +171,9 @@ function openfs(dir::AbstractString; readonly::Bool=false, kwargs...)
     isempty(names) && (names = ["default"])
     for n in names
         n == "default" && continue
-        startswith(n, "/") && n != "/" && checkpath(n, :openfs) == n ||
-            throw(FSError(:openfs, String(dir), "column family $(repr(n)) is not a RocksFS mount point"))
+        startswith(n, "/") && n != "/" && !endswith(n, "/") && all(isdirname, eachsplit(SubString(n, 2), '/')) ||
+            throw(FSError(:openfs, String(dir), "column family $(repr(n)) is not a RocksFS mount point: a mount point " *
+                                                "is the path of a directory, and a directory name has no dot"))
     end
     readonly || mkpath(dir)
     db = RocksDB.opendb(String(dir); column_families=names, read_only=readonly, kwargs...)
@@ -185,17 +243,27 @@ stored(fs::FS, p::String) = (checkopen(fs, :read); (p == "/" || ismount(fs, p)) 
 
 """
     isfile(fs, path) -> Bool
+
+Whether `path` is a file that exists. `false` for the path of a directory.
 """
-Base.isfile(fs::FS, path::AbstractString) = stored(fs, checkpath(path, :isfile)) !== nothing
+function Base.isfile(fs::FS, path::AbstractString)
+    p, isfile_ = pathkind(path, :isfile)
+    isfile_ ? stored(fs, p) !== nothing : (checkopen(fs, :isfile); false)
+end
 
 """
     isdir(fs, path) -> Bool
 
-Whether `path` is the root, a mount point, or has some file under it.
+Whether `path` is the root, a mount point, or has some file under it. `false` for the path of a file.
 """
 function Base.isdir(fs::FS, path::AbstractString)
-    p = checkpath(path, :isdir)
+    p, isfile_ = pathkind(path, :isdir)
     checkopen(fs, :isdir)
+    isfile_ ? false : dirthere(fs, p)
+end
+
+"Whether the checked directory path `p` is the root, a mount point, above one, or has some file under it."
+function dirthere(fs::FS, p::String)
     (p == "/" || ismount(fs, p) || hasmountbelow(fs, p)) && return true
     cf, k = locate(fs, p)
     found = false
@@ -206,18 +274,27 @@ function Base.isdir(fs::FS, path::AbstractString)
     found
 end
 
-Base.ispath(fs::FS, path::AbstractString) = isfile(fs, path) || isdir(fs, path)
+"""
+    ispath(fs, path) -> Bool
+
+Whether `path` is a file or a directory that exists.
+"""
+function Base.ispath(fs::FS, path::AbstractString)
+    p, isfile_ = pathkind(path, :ispath)
+    checkopen(fs, :ispath)
+    isfile_ ? stored(fs, p) !== nothing : dirthere(fs, p)
+end
 
 """
     read(fs, path) -> Vector{UInt8}
     read(fs, path, String) -> String
 
-The contents of a file; throws `FSError` if it does not exist.
+The contents of a file; throws `FSError` if it does not exist, or if `path` is the path of a directory.
 """
 function Base.read(fs::FS, path::AbstractString)
-    p = checkpath(path, :read)
+    p = checkfile(path, :read)
     v = stored(fs, p)
-    v === nothing && throw(FSError(:read, p, isdir(fs, p) ? "is a directory" : "no such file"))
+    v === nothing && throw(FSError(:read, p, "no such file"))
     Vector{UInt8}(v)
 end
 Base.read(fs::FS, path::AbstractString, ::Type{String}) = String(read(fs, path))
@@ -225,10 +302,10 @@ Base.read(fs::FS, path::AbstractString, ::Type{String}) = String(read(fs, path))
 """
     get(fs, path, default)
 
-The contents of a file (bytes), or `default` if there is no such file.
+The contents of a file (bytes), or `default` if there is no such file. `path` is the path of a file.
 """
 function Base.get(fs::FS, path::AbstractString, default)
-    v = stored(fs, checkpath(path, :get))
+    v = stored(fs, checkfile(path, :get))
     v === nothing ? default : Vector{UInt8}(v)
 end
 
@@ -238,10 +315,9 @@ end
 The names (or, with `join`, the full paths) of the files and directories directly under a directory, sorted.
 """
 function Base.readdir(fs::FS, path::AbstractString="/"; join::Bool=false)
-    p = checkpath(path, :readdir)
-    if !isdir(fs, p)
-        throw(FSError(:readdir, p, isfile(fs, p) ? "is a file, not a directory" : "no such directory"))
-    end
+    p = checkdir(path, :readdir)
+    checkopen(fs, :readdir)
+    dirthere(fs, p) || throw(FSError(:readdir, p, "no such directory"))
     cf, k = locate(fs, p)
     pre = dirprefix(k)
     names = String[]
@@ -283,7 +359,7 @@ Every file under a directory, at any depth, as `full path => contents`, sorted b
 there. This is how something stored as several files (a session and its steps) is read in one pass.
 """
 function scan(fs::FS, path::AbstractString="/")
-    p = checkpath(path, :scan)
+    p = checkdir(path, :scan)
     checkopen(fs, :scan)
     out = Pair{String,Vector{UInt8}}[]
     cf, k = locate(fs, p)
@@ -304,13 +380,13 @@ end
 """
     filepaths(fs, path="/") -> Vector{String}
 
-The full paths of every file under a directory, at any depth, sorted: `scan` without reading the contents. A file gives
-itself; a path that is not there gives nothing.
+The full paths of every file under a directory, at any depth, sorted: `scan` without reading the contents. The path
+of a file gives itself, if the file exists; a path that is not there gives nothing.
 """
 function filepaths(fs::FS, path::AbstractString="/")
-    p = checkpath(path, :filepaths)
+    p, isfile_ = pathkind(path, :filepaths)
     checkopen(fs, :filepaths)
-    isfile(fs, p) && return [p]
+    isfile_ && return stored(fs, p) === nothing ? String[] : [p]
     out = String[]
     cf, k = locate(fs, p)
     m = owner(fs, p)
@@ -379,12 +455,12 @@ directories (implicit ones and mount points), sorted, whose name matches `name` 
 function find(fs::FS, path::AbstractString="/"; name::Union{Nothing,AbstractString,Regex}=nothing, type::Symbol=:any,
               mindepth::Integer=0, maxdepth::Integer=typemax(Int))
     type in (:any, :file, :dir) || throw(ArgumentError("type is :any, :file or :dir, not $(repr(type))"))
-    p = checkpath(path, :find)
+    p, isfile_ = pathkind(path, :find)
     checkopen(fs, :find)
     ispath(fs, p) || return String[]
     fs_ = filepaths(fs, p)
     dirs = Set{String}()
-    isdir(fs, p) && p != "/" && push!(dirs, p)
+    !isfile_ && p != "/" && push!(dirs, p)
     for f in fs_, a in ancestors(f)
         (p == "/" || startswith(a, dirprefix(p))) && push!(dirs, a)
     end
@@ -441,7 +517,7 @@ struct Op
     kind::Symbol            # :write or :rm
     path::String
     data::Vector{UInt8}
-    recursive::Bool
+    recursive::Bool         # of a removal: the path is the path of a directory
     force::Bool
 end
 
@@ -461,29 +537,31 @@ bytes(data::AbstractVector{UInt8}) = Vector{UInt8}(data)   # a copy: a lazy view
 """
     write(b::Batch, path, data)
 
-Stages writing `data` (a string or bytes) as the contents of `path`.
+Stages writing `data` (a string or bytes) as the contents of the file `path`.
 """
 function Base.write(b::Batch, path::AbstractString, data::Union{AbstractString,AbstractVector{UInt8}})
-    push!(b.ops, Op(:write, checkpath(path, :write), bytes(data), false, false))
+    push!(b.ops, Op(:write, checkfile(path, :write), bytes(data), false, false))
     b
 end
 
 """
     rm(b::Batch, path; recursive=false, force=false)
 
-Stages removing a file, or a directory and everything under it (`recursive`). Without `force`, a missing path is an
-error when the batch is applied.
+Stages removing a file, or, with `recursive`, a directory and everything under it. The path of a directory without
+`recursive` is an error at once. Without `force`, a path that is not there is an error when the batch is applied.
 """
 function Base.rm(b::Batch, path::AbstractString; recursive::Bool=false, force::Bool=false)
-    push!(b.ops, Op(:rm, checkpath(path, :rm), UInt8[], recursive, force))
+    p, isfile_ = pathkind(path, :rm)
+    isfile_ || recursive || throw(FSError(:rm, p, "is the path of a directory (use recursive=true)"))
+    push!(b.ops, Op(:rm, p, UInt8[], !isfile_, force))
     b
 end
 
 """
     batch(f, fs) -> f's value
 
-Runs `f(b)`, which stages writes and removals on `b`, and then applies them all at once: either all of them are
-written or, if `f` or a check fails, none is.
+Runs `f(b)`, which stages writes and removals on `b`, and then applies them all at once, in order: either all of them
+are written or, if `f` fails or a removal without `force` finds nothing to remove, none is.
 """
 function batch(f::Function, fs::FS)
     b = Batch(fs, Op[])
@@ -495,8 +573,8 @@ end
 """
     write(fs, path, data) -> number of bytes
 
-Writes a file (creating its directories). Fails if `path` or one of its parents is a directory or a file,
-respectively.
+Writes a file (creating its directories). `path` is the path of a file: its name has an extension, and no name above
+it has one. Nothing is read from the base.
 """
 function Base.write(fs::FS, path::AbstractString, data::Union{AbstractString,AbstractVector{UInt8}})
     b = write(Batch(fs, Op[]), path, data)
@@ -507,7 +585,8 @@ end
 """
     rm(fs, path; recursive=false, force=false)
 
-Removes a file or, with `recursive`, a directory and everything under it (mount points stay, empty).
+Removes a file or, with `recursive`, a directory and everything under it (mount points stay, empty). Without `force`,
+a path that is not there is an error.
 """
 function Base.rm(fs::FS, path::AbstractString; recursive::Bool=false, force::Bool=false)
     apply!(rm(Batch(fs, Op[]), path; recursive, force))
@@ -515,127 +594,148 @@ function Base.rm(fs::FS, path::AbstractString; recursive::Bool=false, force::Boo
 end
 
 """
-What the paths look like as a batch is checked: what the batch has written and removed so far, and what was read from
-the base. The base does not change while a batch is checked (the writer's lock is held), so each fact about it is read
-once per batch, and the seeks reuse one iterator per column family. With this, checking a write costs about the same
-whatever the size of the batch.
+    mv(fs, src, dst; force=false)
+
+Moves the file `src` to the path `dst`, in one atomic write: a read, and a batch with a write and a removal. `dst` is
+the path of a file. `src` is taken as it is stored and need not follow the rules of names, which is how a file written
+by RocksFS 1.1 under another name is renamed (see [`invalidpaths`](@ref)). Fails if `src` is not a file, or if `dst`
+exists and `force` is not given.
 """
-struct Overlay
-    files::Dict{String,Bool}                  # paths the batch wrote (true) or removed (false)
-    below::Dict{String,Int}                   # directory → files the batch wrote under it, and did not remove
-    cleared::Vector{String}                   # directory prefixes emptied (`/a/`; `/` for everything)
-    base_file::Dict{String,Bool}              # whether a path is a file in the base
-    base_empty::Set{String}                   # directories with nothing under them in the base
-    iters::Dict{String,RocksDB.DBIterator}    # one per mount point (`default` for the root family)
-end
-Overlay() = Overlay(Dict{String,Bool}(), Dict{String,Int}(), String[], Dict{String,Bool}(), Set{String}(),
-                    Dict{String,RocksDB.DBIterator}())
-
-covered(o::Overlay, p::String) = any(c -> startswith(p, c), o.cleared)
-
-"Notes that the batch wrote (`d = 1`) or took back (`d = -1`) file `p`, in the counts of its directories."
-function count_below!(o::Overlay, p::String, d::Int)
-    for a in ancestors(p)
-        o.below[a] = get(o.below, a, 0) + d
+function Base.mv(fs::FS, src::AbstractString, dst::AbstractString; force::Bool=false)
+    d = checkfile(dst, :mv)
+    s = String(src)
+    startswith(s, "/") && !endswith(s, "/") || throw(FSError(:mv, s, "a path starts with '/' and does not end with one"))
+    checkopen(fs, :mv)
+    fs.readonly && throw(FSError(:mv, s, "the file system is read-only"))
+    lock(fs.lock) do
+        v = stored(fs, s)
+        v === nothing && throw(FSError(:mv, s, "no such file"))
+        s == d && return
+        force || stored(fs, d) === nothing || throw(FSError(:mv, d, "already exists (use force=true)"))
+        wb = RocksDB.WriteBatch()
+        cf, k = locate(fs, d)
+        put!(wb, k, Vector{UInt8}(v); cf)
+        cf, k = locate(fs, s)
+        delete!(wb, k; cf)
+        RocksDB.write!(fs.db, wb)
     end
+    nothing
 end
 
-function file_exists(fs::FS, o::Overlay, p::String)
-    haskey(o.files, p) && return o.files[p]
-    covered(o, p) && return false
-    get!(() -> stored(fs, p) !== nothing, o.base_file, p)
+"""
+What a batch has done so far, kept only for a batch that has a removal without `force`: such a removal is an error when
+there is nothing to remove, and "nothing" counts the operations before it in the same batch. `files` has the paths the
+batch wrote (`true`) or removed (`false`), and `cleared` the directory prefixes it emptied (`/a/`; `/` for everything).
+"""
+struct Staged
+    files::Dict{String,Bool}
+    cleared::Vector{String}
+end
+Staged() = Staged(Dict{String,Bool}(), String[])
+
+covered(st::Staged, p::String) = any(c -> startswith(p, c), st.cleared)
+
+"Whether file `p` exists, counting what the batch has done so far."
+function file_staged(fs::FS, st::Staged, p::String)
+    haskey(st.files, p) && return st.files[p]
+    covered(st, p) && return false
+    stored(fs, p) !== nothing
 end
 
-"Whether directory `p` has something under it, counting what the batch has done so far."
-function dir_exists(fs::FS, o::Overlay, p::String)
+"Whether directory `p` exists (the root, a mount point or above one, or some file under it), counting what the batch has done so far."
+function dir_staged(fs::FS, st::Staged, p::String)
     (p == "/" || ismount(fs, p) || hasmountbelow(fs, p)) && return true
-    get(o.below, p, 0) > 0 && return true
-    covered(o, dirprefix(p)) && return false
-    p in o.base_empty && return false
-    # a file of the base is not a directory of it: a point read (what rewriting a file asks) instead of a seek
-    get!(() -> stored(fs, p) !== nothing, o.base_file, p) && return false
+    pre = dirprefix(p)
+    any(((f, there),) -> there && startswith(f, pre), st.files) && return true
+    covered(st, pre) && return false
     cf, k = locate(fs, p)
     m = owner(fs, p)
-    it = get!(() -> RocksDB.DBIterator(fs.db; cf), o.iters, m)
-    pre = dirprefix(k)
-    RocksDB.seek!(it, pre)
-    any_key = false
-    while RocksDB.valid(it)
-        key = String(RocksDB.key(it))
-        startswith(key, pre) || break
-        any_key = true
-        full = fullpath(m, key)
-        get(o.files, full, true) && !covered(o, full) && return true
-        RocksDB.advance!(it)
+    found = false
+    eachkey(fs, cf, dirprefix(k)) do key, _
+        get(st.files, fullpath(m, key), true) || return true      # removed by this batch: look further
+        found = true
+        false
     end
-    any_key || push!(o.base_empty, p)
-    false
+    found
 end
 
 delete_range!(wb::RocksDB.WriteBatch, cf, from::String, upto::String) = RocksDB.delete_range!(wb, from, upto; cf)
 
-"Checks every staged operation against the base and the operations before it, then writes them in one batch."
+"""
+Writes the staged operations, in order, in one RocksDB batch, under the writer's lock. A write and a removal with
+`force` read nothing. A removal without `force` reads whether its path is there ([`Staged`](@ref)).
+"""
 function apply!(b::Batch)
     fs = b.fs
     isempty(b.ops) && return nothing
     checkopen(fs, first(b.ops).kind)
     fs.readonly && throw(FSError(first(b.ops).kind, first(b.ops).path, "the file system is read-only"))
     lock(fs.lock) do
-        o = Overlay()
-        try
-            stage!(fs, o, b.ops)
-        finally
-            foreach(finalize, values(o.iters))
+        st = any(op -> op.kind === :rm && !op.force, b.ops) ? Staged() : nothing
+        wb = RocksDB.WriteBatch()
+        for op in b.ops
+            stage!(fs, wb, st, op)
+        end
+        RocksDB.write!(fs.db, wb)
+    end
+    nothing
+end
+
+"Adds one staged operation to the RocksDB batch `wb`. `op.recursive` says that the path is the path of a directory."
+function stage!(fs::FS, wb::RocksDB.WriteBatch, st::Union{Nothing,Staged}, op::Op)
+    p = op.path
+    if op.kind === :write
+        cf, k = locate(fs, p)
+        put!(wb, k, op.data; cf)
+        st === nothing || (st.files[p] = true)
+    elseif !op.recursive
+        op.force || file_staged(fs, st, p) || throw(FSError(:rm, p, "no such file"))
+        cf, k = locate(fs, p)
+        delete!(wb, k; cf)
+        st === nothing || (st.files[p] = false)
+    else
+        op.force || dir_staged(fs, st, p) || throw(FSError(:rm, p, "no such directory"))
+        pre = dirprefix(p)
+        cf, k = locate(fs, p)
+        kp = dirprefix(k)
+        delete_range!(wb, cf, kp, prefixend(kp))
+        for m in fs.mounts
+            startswith(m, pre) && delete_range!(wb, column_family(fs, m), "/", "0")
+        end
+        if st !== nothing
+            for f in collect(keys(st.files))
+                st.files[f] && startswith(f, pre) && (st.files[f] = false)
+            end
+            push!(st.cleared, pre)
         end
     end
     nothing
 end
 
-"Checks the operations one by one against the base and the ones before them, and writes them in one RocksDB batch."
-function stage!(fs::FS, o::Overlay, ops::Vector{Op})
-    wb = RocksDB.WriteBatch()
-    for op in ops
-        p = op.path
-        if op.kind === :write
-            (p == "/" || ismount(fs, p)) && throw(FSError(:write, p, "is a directory"))
-            for a in ancestors(p)
-                file_exists(fs, o, a) && throw(FSError(:write, p, "$a is a file"))
+"""
+    invalidpaths(fs) -> Vector{String}
+
+The paths stored in the base that are not the path of a file by the rules of names ([`isfilename`](@ref),
+[`isdirname`](@ref)), sorted. A base written by RocksFS 1.2 or later has none. A base written by RocksFS 1.1 can have
+some: a file without an extension, or under a directory whose name has a dot. Such a file cannot be read or written by
+its path; `mv(fs, src, dst)` gives it a valid one. It walks every key of the base, without the contents.
+"""
+function invalidpaths(fs::FS)
+    checkopen(fs, :invalidpaths)
+    out = String[]
+    for m in vcat("default", fs.mounts)
+        eachkey(fs, column_family(fs, m), "/") do key, _
+            full = fullpath(m, key)
+            valid = try
+                pathkind(full, :invalidpaths)[2]
+            catch e
+                e isa FSError || rethrow()
+                false
             end
-            dir_exists(fs, o, p) && throw(FSError(:write, p, "is a directory"))
-            cf, k = locate(fs, p)
-            put!(wb, k, op.data; cf)
-            get(o.files, p, false) || count_below!(o, p, 1)
-            o.files[p] = true
-        else
-            isf = file_exists(fs, o, p)
-            isd = dir_exists(fs, o, p)
-            if !isf && !isd
-                op.force || throw(FSError(:rm, p, "no such file or directory"))
-                continue
-            end
-            isd && !op.recursive && throw(FSError(:rm, p, "is a directory (use recursive=true)"))
-            if isf
-                cf, k = locate(fs, p)
-                delete!(wb, k; cf)
-                get(o.files, p, false) && count_below!(o, p, -1)
-                o.files[p] = false
-            end
-            if isd
-                pre = dirprefix(p)
-                cf, k = locate(fs, p)
-                kp = dirprefix(k)
-                delete_range!(wb, cf, kp, prefixend(kp))
-                for m in fs.mounts
-                    startswith(m, pre) && delete_range!(wb, column_family(fs, m), "/", "0")
-                end
-                for f in collect(keys(o.files))
-                    o.files[f] && startswith(f, pre) && (o.files[f] = false; count_below!(o, f, -1))
-                end
-                push!(o.cleared, pre)
-            end
+            valid || push!(out, full)
         end
     end
-    RocksDB.write!(fs.db, wb)
+    sort!(out)
 end
 
 """
@@ -654,17 +754,13 @@ keyword arguments go to `RocksDB.Options` for that family now; when the base is 
 options given to `openfs`.
 """
 function mount!(fs::FS, path::AbstractString; kwargs...)
-    p = checkpath(path, :mount!)
+    p = checkdir(path, :mount!)
     checkopen(fs, :mount!)
     fs.readonly && throw(FSError(:mount!, p, "the file system is read-only"))
     p == "/" && throw(FSError(:mount!, p, "the root cannot be mounted"))
     lock(fs.lock) do
         ismount(fs, p) && throw(FSError(:mount!, p, "is already a mount point"))
-        for a in ancestors(p)
-            isfile(fs, a) && throw(FSError(:mount!, p, "$a is a file"))
-        end
-        isfile(fs, p) && throw(FSError(:mount!, p, "is a file"))
-        isdir(fs, p) && throw(FSError(:mount!, p, "is a directory that already exists"))
+        dirthere(fs, p) && throw(FSError(:mount!, p, "is a directory that already exists"))
         options = isempty(kwargs) ? fs.db.options : RocksDB.Options(; kwargs...)
         RocksDB.create_column_family(fs.db, p; options)
         push!(fs.mounts, p)

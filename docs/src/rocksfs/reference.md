@@ -6,17 +6,19 @@ CurrentModule = RocksDB.RocksFS
 
 
 This page describes every function and type of `RocksDB.RocksFS`. The module exports `FS`,
-`FSError`, `openfs`, `isvalidname`, `batch`, `scan`, `filepaths`, `find`, `glob`, `mount!`,
-`mounts`, `backup`, `compact!`, `eachfile`, `import!` and `checkpoint`, and adds methods to `Base`
-functions (`read`, `write`, `rm`, `readdir`, `isfile`, `isdir`, `ispath`, `get`, `close`, `isopen`,
-`lock`), so those are called by their usual names. `batch`, `compact!` and `checkpoint` are methods
+`FSError`, `openfs`, `isvalidname`, `isfilename`, `isdirname`, `batch`, `scan`, `filepaths`, `find`,
+`glob`, `mount!`, `mounts`, `backup`, `compact!`, `eachfile`, `import!`, `checkpoint` and
+`invalidpaths`, and adds methods to `Base` functions (`read`, `write`, `rm`, `mv`, `readdir`,
+`isfile`, `isdir`, `ispath`, `get`, `close`, `isopen`, `lock`), so those are called by their usual
+names. `batch`, `compact!` and `checkpoint` are methods
 of RocksDB.jl's functions of those names, so `using RocksDB, RocksDB.RocksFS` brings no clash.
 `RocksFS.dump`, `RocksFS.load` and `RocksFS.verify_dump` are not exported (`Base` has a `dump`, and
 `load` is too common a name).
 
-Unless a section says otherwise, a function that takes a path checks it first and throws
-`FSError(op, path, msg)` if it is malformed (see [Paths](@ref rocksfs-paths)), with `op` the name of the
-function.
+Unless a section says otherwise, a function that takes a path checks its text first and throws
+`FSError(op, path, msg)` if it is malformed, or if it is the path of a file where the path of a
+directory is needed, or the other way (see [Paths](@ref rocksfs-paths)), with `op` the name of the
+function. The check reads nothing from the base.
 
 ---
 
@@ -25,68 +27,103 @@ function.
 A path is a `String` (any `AbstractString` is accepted and converted) with this form:
 
 - It starts with `/`, and does not end with `/`. The root, `/`, is the only path that ends with
-  one.
-- Its components, the parts between slashes, are each one or more characters (no length cap) among `A`–`Z`,
-  `a`–`z`, `0`–`9`, `.`, `_` and `-`.
-- No component is `.` or `..`. Names that merely start with a dot (`.keep`) or contain dots
-  (`a..b`) are valid.
-- So there are no empty components (`//`), no spaces, no other punctuation, and no non-ASCII
-  letters (`año` is invalid).
+  one, and it is a directory.
+- Its names, the parts between slashes, each have one or more characters (no length cap) among
+  `A`–`Z`, `a`–`z`, `0`–`9`, `.`, `_` and `-`.
+- **A file name** is a stem, a dot and an extension. The stem has one or more characters of the
+  alphabet, dots included. The extension has 1 to 16 letters or digits. `profile.json`,
+  `001.json`, `a.b.txt`, `u_01-JE.x` and `v.f32` are file names.
+- **A directory name** has no dot. `users`, `u_01-JE` and `001` are directory names.
+- A name with a dot that is not a file name is not a name: `v1.` (no extension), `.keep` (no
+  stem), `a.b_c` (the extension has a `_`), an extension of 17 characters, `.` and `..`.
+- **The path of a file** has directory names and, last, a file name: `/users/ana/profile.json`.
+  **The path of a directory** has directory names only: `/users/ana`. A file name before the last
+  place (`/a.json/b.txt`) makes the path invalid.
+- So there are no empty names (`//`), no spaces, no other punctuation, and no non-ASCII letters
+  (`año` is invalid).
 
-Malformed paths throw `FSError` with one of two messages:
+A path is therefore the path of a file or of a directory by its text, never both, and nothing has
+to be read to know which. A function that needs one kind refuses the other.
+
+Malformed paths, and paths of the wrong kind, throw `FSError` with one of these messages:
 
 ```julia
-write(fs, "users/x", "")
-# ERROR: RocksFS.write("users/x"): a path starts with '/' and does not end with one
-write(fs, "/a b", "")
-# ERROR: RocksFS.write("/a b"): invalid component "a b": letters, digits, '.', '_' and '-' only, and not '.' or '..'
+write(fs, "users/x.txt", "")
+# ERROR: RocksFS.write("users/x.txt"): a path starts with '/' and does not end with one
+write(fs, "/a b.txt", "")
+# ERROR: RocksFS.write("/a b.txt"): invalid name "a b.txt": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits
+write(fs, "/a.json/b.txt", "")
+# ERROR: RocksFS.write("/a.json/b.txt"): "a.json" is the name of a file (it has an extension), and it is used as a directory
+write(fs, "/users/ana", "")
+# ERROR: RocksFS.write("/users/ana"): is the path of a directory: the name of a file ends with a dot and an extension
+readdir(fs, "/users/ana/profile.json")
+# ERROR: RocksFS.readdir("/users/ana/profile.json"): is the path of a file (its name has an extension), not of a directory
 ```
 
-There is no normalization and no escaping: `/a/./b` is rejected, not simplified, and a name
+There is no normalization and no escaping: `/a/./b.txt` is rejected, not simplified, and a name
 outside the alphabet must be mapped to one inside it by the program (a numeric id, a hash, a
-slug).
+slug). An identifier with dots that names a directory needs the same: `v1.2` as `v1_2`.
 
 !!! note "A final newline is not a name"
 
-    The component check is the regular expression `^[A-Za-z0-9._-]+\z`: `\z` and not `$`, because
-    in Julia's (PCRE) regular expressions `$` also matches before a final `"\n"`. So
-    `isvalidname("abc\n")` is `false`, and `"/abc\n"` or `"/a\n/b"` throw `FSError`.
+    The checks are the regular expressions `^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,16}\z` and
+    `^[A-Za-z0-9_-]+\z`: `\z` and not `$`, because in Julia's (PCRE) regular expressions `$` also
+    matches before a final `"\n"`. So `isfilename("abc.txt\n")` is `false`, and `"/abc.txt\n"` or
+    `"/a\n/b.txt"` throw `FSError`.
+
+!!! note "A base written by RocksFS 1.1"
+
+    Until 1.1 any name could be a file or a directory. A base written by 1.1 can hold paths that
+    are not the path of a file by these rules; see [`invalidpaths`](@ref rocksfs-invalidpaths).
 
 ### [Byte order](@id rocksfs-byte-order)
 
 RocksDB keeps keys sorted by bytes. In ASCII, `-` (0x2d) and `.` (0x2e) come before `/` (0x2f),
-so the key `/a-b/x` sorts *before* `/a/x`, between `/a` and the files under `/a/`. The functions
+so the key `/a-b/x.txt` sorts *before* `/a/x.txt`, and so does the file `/a.txt`. The functions
 deal with this as follows:
 
-- `readdir` returns names sorted as strings (`"a" < "a-b" < "a.c"`), which is not the order in
+- `readdir` returns names sorted as strings (`"a" < "a-b" < "a.txt"`), which is not the order in
   which it meets them in the keys. Its skip to the next child does not depend on the neighbours
   being in any order (see [Design](@ref rocksfs-readdir-by-seeking)).
 - `scan` returns files in key order, which is plain string order of the full paths.
-- `rm(…; recursive=true)` on `/a` removes exactly the keys that start with `/a/`; `/a-b/x` and
-  `/a.c` are untouched.
+- `rm(…; recursive=true)` on `/a` removes exactly the keys that start with `/a/`; `/a-b/x.txt` and
+  `/a.txt` are untouched.
 
-With files `/a/x`, `/a-b/x`, `/a.c`, `/a/y/z` and `/b`:
+With files `/a/x.txt`, `/a-b/x.txt`, `/a.txt`, `/a/y/z.txt` and `/b.txt`:
 
 ```julia
-readdir(fs)               # ["a", "a-b", "a.c", "b"]
-first.(scan(fs))          # ["/a-b/x", "/a.c", "/a/x", "/a/y/z", "/b"]
+readdir(fs)               # ["a", "a-b", "a.txt", "b.txt"]
+first.(scan(fs))          # ["/a-b/x.txt", "/a.txt", "/a/x.txt", "/a/y/z.txt", "/b.txt"]
 ```
 
-### `isvalidname`
+### `isfilename`, `isdirname`, `isvalidname`
 
 ```julia
+isfilename(name::AbstractString) -> Bool
+isdirname(name::AbstractString) -> Bool
 isvalidname(name::AbstractString) -> Bool
 ```
 
-Whether `name` can be one component of a path: one or more of letters, digits, `.`, `_` and `-`,
-and not `.` or `..`. It never throws. Use it on anything that comes from outside before
-interpolating it into a path.
+- `isfilename`: whether `name` can be the name of a file: a stem, a dot and an extension of 1 to
+  16 letters or digits.
+- `isdirname`: whether `name` can be the name of a directory: letters, digits, `_` and `-`,
+  without a dot.
+- `isvalidname`: one or the other. Until 1.1 it accepted every name of the alphabet except `.`
+  and `..`.
+
+They never throw. Use them on anything that comes from outside before interpolating it into a
+path: `isdirname` for a user name that becomes a directory, `isfilename` for a file name.
 
 ```julia
-isvalidname("account.json")       # true
-isvalidname("u_01-JE.x")          # true
-isvalidname("a/b")                # false
-isvalidname(repeat("a", 256))     # false
+isfilename("account.json")        # true
+isfilename("u_01-JE.x")           # true
+isfilename("account")             # false
+isfilename(".keep")               # false
+isdirname("u_01-JE")              # true
+isdirname("v1.2")                 # false
+isdirname("a/b")                  # false
+isdirname(repeat("a", 300))       # true
+isvalidname("v1.")                # false
 ```
 
 ---
@@ -114,10 +151,12 @@ Opens the file system kept in the RocksDB database in folder `dir`, with all its
 
 Errors:
 
-- `FSError(:openfs, dir, "column family … is not a RocksFS mount point")` if the database has a
-  column family whose name is not `default` and does not start with `/` (it is not a RocksFS
-  base). A name that starts with `/` but is not a valid path throws the path's own `FSError`
-  (`op` `:openfs`).
+- `FSError(:openfs, dir, "column family … is not a RocksFS mount point: …")` if the database has
+  a column family whose name is not `default` and is not the path of a directory: it is not a
+  RocksFS base, or it is a base written by 1.1 with a mount point whose name has a dot.
+
+`openfs` does not look at the paths of the files. A base written by 1.1 opens also when some of
+its paths break the rules of names (see [`invalidpaths`](@ref rocksfs-invalidpaths)).
 - `RocksDB.RocksDBException` from RocksDB itself, in particular:
   - when another process has the base open for writing:
     `IO error: While lock file: …/LOCK: Resource temporarily unavailable`;
@@ -138,8 +177,8 @@ issue: every RocksFS function closes its own before returning.
 
 !!! note "A closed handle"
 
-    Every operation on a closed `FS` (`read`, `get`, `isfile`, `isdir`, `readdir`, `scan`, a write, a
-    batch, `mount!`, `backup`, `compact!`) throws `FSError(op, dir, "the file system is closed")`
+    Every operation on a closed `FS` (`read`, `get`, `isfile`, `isdir`, `ispath`, `readdir`, `scan`,
+    `filepaths`, a write, a removal, `mv`, a batch, `mount!`, `backup`, `compact!`, `invalidpaths`) throws `FSError(op, dir, "the file system is closed")`
     instead of reaching RocksDB, which would crash the process on a closed handle. The `openfs(f, dir)`
     form keeps the handle inside its block.
 
@@ -156,7 +195,7 @@ end
 ```
 
 The handle that `openfs` returns. Its fields are readable; `fs.dir` is handy for the size of
-the folder or a backup next to it. Writing to `fs.db` directly bypasses every check of RocksFS
+the folder or a backup next to it. Writing to `fs.db` directly bypasses the rules of names
 (and inside a mount the keys are relative to the mount point; see
 [Design](@ref rocksfs-key-layout)). `show` prints the folder, `read-only` if so, and the mounts:
 
@@ -180,10 +219,11 @@ read(fs::FS, path::AbstractString) -> Vector{UInt8}
 read(fs::FS, path::AbstractString, ::Type{String}) -> String
 ```
 
-The contents of a file (a fresh vector, which the caller may modify).
+The contents of a file (a fresh vector, which the caller may modify). `path` is the path of a
+file.
 
-Errors: `FSError(:read, path, "no such file")`, or `FSError(:read, path, "is a directory")` if
-`path` is a directory (the root and mount points included).
+Errors: `FSError(:read, path, "no such file")`, or the error of a path that is the path of a
+directory (the root and mount points included).
 
 ### `get`
 
@@ -191,8 +231,8 @@ Errors: `FSError(:read, path, "no such file")`, or `FSError(:read, path, "is a d
 get(fs::FS, path::AbstractString, default) -> Vector{UInt8} or default
 ```
 
-The contents of a file, or `default` if there is no file at `path` (a missing path and a
-directory both give `default`). It throws only for a malformed path (`op` `:get`).
+The contents of a file, or `default` if there is no file at `path`. `path` is the path of a file:
+a malformed path and the path of a directory throw (`op` `:get`).
 
 ### `isfile`, `isdir`, `ispath`
 
@@ -202,13 +242,14 @@ isdir(fs::FS, path::AbstractString) -> Bool
 ispath(fs::FS, path::AbstractString) -> Bool
 ```
 
-- `isfile`: whether a file is stored at `path`.
+- `isfile`: whether a file is stored at `path`. `false` for the path of a directory, without a
+  read.
 - `isdir`: whether `path` is the root, a mount point, an ancestor of a mount point, or has at
-  least one file under it. It looks at one key at most (a seek), so it is cheap on any directory.
-- `ispath`: `isfile || isdir`.
+  least one file under it. It looks at one key at most (a seek). `false` for the path of a file,
+  without a read.
+- `ispath`: `isfile` for the path of a file, `isdir` for the path of a directory.
 
-They throw only for a malformed path. `ispath` reports it with `op` `:isfile`, since it checks
-`isfile` first.
+They throw only for a malformed path, each with its own `op`.
 
 ### `readdir`
 
@@ -224,7 +265,7 @@ The cost grows with the number of *children*, not the number of files below: aft
 subdirectory is found, `readdir` seeks past all of its contents (see
 [Design](@ref rocksfs-readdir-by-seeking)).
 
-Errors: `FSError(:readdir, path, "is a file, not a directory")`, or
+Errors: the error of a path that is the path of a file, or
 `FSError(:readdir, path, "no such directory")`. An empty mount point is a directory and lists as
 `String[]`.
 
@@ -238,8 +279,8 @@ Every file under the directory `path`, at any depth, as `full path => contents`,
 (key order: see [Byte order](@ref rocksfs-byte-order)). Files in mounts below `path` are included. It reads
 everything into memory, so scan the smallest directory that contains what you need.
 
-`scan` does not throw for a path that is not a directory: a missing path and a file both give
-an empty vector. It throws only for a malformed path.
+A directory that is not there gives an empty vector. `scan` throws for a malformed path and for
+the path of a file.
 
 ### `filepaths`
 
@@ -248,8 +289,8 @@ filepaths(fs::FS, path::AbstractString="/") -> Vector{String}
 ```
 
 The full paths of every file under the directory `path`, at any depth, sorted: what `scan` gives
-without the contents (the values are not read). A file gives itself; a missing path gives an
-empty vector. Files in mounts below `path` are included.
+without the contents (the values are not read). The path of a file gives itself if the file is
+there; a path that is not there gives an empty vector. Files in mounts below `path` are included.
 
 ### `find`
 
@@ -283,15 +324,17 @@ directory that is walked (`find`), not the whole tree. A pattern without wildcar
 itself if it is there.
 
 Errors: `FSError(:glob, pattern, "a pattern starts with '/'")`, and the usual one for an invalid
-literal component.
+name among the ones before the first wildcard. Nothing is under a file, so a pattern that goes on
+after a file name matches nothing.
 
 ---
 
 ## Writing
 
-Every write takes the writer's lock, checks each operation, and writes one RocksDB write batch.
-All writing functions throw `FSError(op, path, "the file system is read-only")` on a read-only
-handle.
+Every write takes the writer's lock and writes one RocksDB write batch. A write reads nothing from
+the base: the text of the path says that it is the path of a file, and the rules of names make it
+impossible for it to be a directory too. All writing functions throw
+`FSError(op, path, "the file system is read-only")` on a read-only handle.
 
 ### `write`
 
@@ -303,13 +346,8 @@ Writes `data` (the bytes of a string, or a byte vector, which is copied) as the 
 the file `path`, replacing it if it exists, and returns the number of bytes. The directories on
 the way need not exist and are not created as such: they exist because the file is under them.
 
-Errors (`op` `:write`):
-
-- `"is a directory"`: `path` is the root, a mount point, an ancestor of a mount point, or has
-  files under it.
-- `"<ancestor> is a file"`: some proper ancestor of `path` is a file, as in
-  `/users/ana/profile.json is a file`.
-- `"the file system is read-only"`.
+Errors (`op` `:write`): the errors of a path that is not the path of a file (malformed, the path
+of a directory, a file name used as a directory), and `"the file system is read-only"`.
 
 ### `rm`
 
@@ -320,13 +358,36 @@ rm(fs::FS, path::AbstractString; recursive::Bool=false, force::Bool=false)
 Removes the file `path` or, with `recursive=true`, the directory `path` and everything under it,
 including the contents of mounts below it. Mount points themselves are not removed: they stay as
 empty directories, and so do their ancestors. A removal of the root with `recursive=true` empties
-the base (mounts stay). Returns `nothing`.
+the base (mounts stay). `recursive=true` with the path of a file removes the file. Returns
+`nothing`.
+
+With `force=true` a removal reads nothing. Without it, `rm` reads whether the path is there: a
+point lookup for a file, a seek for a directory.
 
 Errors (`op` `:rm`):
 
-- `"no such file or directory"`, unless `force=true`, in which case nothing happens.
-- `"is a directory (use recursive=true)"`, also for an empty mount point.
+- `"is the path of a directory (use recursive=true)"`: by the text of the path, also with `force`
+  and when the directory is not there.
+- `"no such file"` or `"no such directory"`, unless `force=true`, in which case nothing happens. A
+  mount point, also an empty one, is a directory that is there.
 - `"the file system is read-only"`.
+
+### `mv`
+
+```julia
+mv(fs::FS, src::AbstractString, dst::AbstractString; force::Bool=false)
+```
+
+Moves the file `src` to the path `dst` in one atomic write: a read of `src`, and a RocksDB batch
+with the write of `dst` and the removal of `src`, under the writer's lock. `dst` is the path of a
+file. `src` is taken as it is stored: it starts with `/` and does not end with one, and it need
+not follow the rules of names. That is how a file that RocksFS 1.1 wrote under another kind of
+name gets a valid path (see [`invalidpaths`](@ref rocksfs-invalidpaths)). Moving a file onto
+itself does nothing. There is no `mv` of a directory: move its files, in a loop over `filepaths`.
+
+Errors (`op` `:mv`): `"no such file"` (with the path `src`), `"already exists (use force=true)"`
+(with the path `dst`), the errors of a `dst` that is not the path of a file, and
+`"the file system is read-only"`.
 
 ### `batch`, `Batch`
 
@@ -337,17 +398,19 @@ rm(b::RocksFS.Batch, path; recursive=false, force=false) -> b
 ```
 
 `batch` creates a `RocksFS.Batch`, calls `f(b)`, and applies what `f` staged on `b`: all of it in
-one RocksDB write batch, or nothing. `write(b, …)` and `rm(b, …)` stage the same operations as
-`write(fs, …)` and `rm(fs, …)`, with the same arguments, and return `b`.
+one RocksDB write batch, in the order of staging, or nothing. `write(b, …)` and `rm(b, …)` stage
+the same operations as `write(fs, …)` and `rm(fs, …)`, with the same arguments, and return `b`.
 
-- The path's form is checked when the operation is staged, so a malformed path throws inside
-  `f`. The other checks run when `f` returns, under the writer's lock, in the order of staging.
-- Each operation is checked against the base as modified by the operations before it in the
-  batch: a recursive removal frees the name for a file, removing the last file of a directory
-  frees the directory's name, and a staged write makes its ancestors directories for the rest
-  of the batch.
-- If `f` throws, or a check fails, nothing is written and the exception propagates (an
-  `FSError` names the first operation that failed).
+- The text of a path is checked when the operation is staged, so a malformed path, a path of the
+  wrong kind, and the path of a directory given to `rm` without `recursive` throw inside `f`.
+- A write and a removal with `force` read nothing when the batch is applied.
+- A removal without `force` is checked when `f` returns, under the writer's lock: it is an error
+  if its path is not there, counting the operations before it in the batch. A file that the batch
+  wrote is there, a file that the batch removed is not, and neither is a file under a directory
+  that the batch removed.
+- The order is kept: a write staged after a recursive removal survives it, and the last write of
+  a path wins.
+- If `f` throws, or a removal finds nothing, nothing is written and the exception propagates.
 - While `f` runs, `fs` shows the base without the staged operations.
 - An operation done on `fs` inside `f` (instead of on `b`) is applied immediately, apart from
   the batch.
@@ -363,7 +426,7 @@ A batch can span mounts; it is still one atomic write.
 lock(f::Function, fs::FS) -> f's value
 ```
 
-Runs `f()` holding the writer's lock (a `ReentrantLock`), the one every write, `mount!` and
+Runs `f()` holding the writer's lock (a `ReentrantLock`), the one every write, `mv`, `mount!` and
 `compact!` of `fs` takes. Reads, checks and writes inside `f` see no write of another task of
 this process in between: use it to read a value and write it back (a counter), or to check and
 consume something once (a token). Writes, batches and further `lock` calls inside `f` work, since
@@ -385,16 +448,22 @@ mount!(fs::FS, path::AbstractString; kwargs...)
 Creates a column family named `path` and makes the directory `path` live in it. From then on
 everything under `path` is stored there, with keys relative to `path`; the paths seen through
 RocksFS do not change. The keyword arguments are `RocksDB.Options` for the new family (for
-instance `compression=:zstd`); without them it gets the options the base was opened with. A
-mount point is a directory even when empty, cannot be written as a file, and survives recursive
+instance `compression=:zstd`); without them it gets the options the base was opened with. `path`
+is the path of a directory. A mount point is a directory even when empty, and survives recursive
 removals. Mounts can be nested (a mount below another mount). There is no unmount.
+
+Mount the directories that hold large values (images, vectors, lists of megabytes). A walk of a
+prefix (`readdir`, `filepaths`, `isdir`, a removal without `force`) seeks, and a seek reads the
+block of the next key in each file of the column family; a large value is a large block. In a
+column family of their own, the large values are not beside the small files (see
+[Design](@ref rocksfs-mounts)).
 
 The options apply now. When the base is reopened, every family gets the options passed to
 `openfs`; RocksDB.jl's `opendb` takes one `Options` for all families, so per-mount options are
 not restored.
 
-Errors (`op` `:mount!`): `"the file system is read-only"`, `"the root cannot be mounted"`,
-`"is already a mount point"`, `"<ancestor> is a file"`, `"is a file"`, and
+Errors (`op` `:mount!`): the errors of a path that is not the path of a directory,
+`"the file system is read-only"`, `"the root cannot be mounted"`, `"is already a mount point"`, and
 `"is a directory that already exists"` (the directory has files, or a mount below it). RocksDB
 errors (an invalid option) propagate as they are.
 
@@ -436,6 +505,31 @@ RocksDB.BackupEngine(backup_dir) do be
 end
 fs = openfs(new_dir)
 ```
+
+### [`invalidpaths`](@id rocksfs-invalidpaths)
+
+```julia
+invalidpaths(fs::FS) -> Vector{String}
+```
+
+The paths stored in the base that are not the path of a file by the rules of names, sorted. A
+base written by 1.2 or later has none. A base written by 1.1 can have some: a file without an
+extension, a file under a directory whose name has a dot. It walks every key of the base, in
+every column family, without reading the contents; it works on a read-only handle.
+
+Such a file is listed by `readdir`, `filepaths`, `scan` and `eachfile`, which read keys as they
+are, and it cannot be read, written or removed by its path, which every function refuses. `mv`
+gives it a valid path:
+
+```julia
+for p in invalidpaths(fs)
+    println(p)                                # decide the new name of each one
+end
+mv(fs, "/users/ana/visits", "/users/ana/visits.txt")
+```
+
+`RocksFS.dump` writes such paths as they are, and `RocksFS.load` and `import!` refuse them: rename
+first, then dump.
 
 ### `compact!`
 
@@ -484,8 +578,8 @@ directory of a running tree. Both write SST files and ingest them, without going
 eachfile(f, fs::FS, path::AbstractString="/")
 ```
 
-Calls `f(path, contents)` for every file under directory `path`, or for `path` itself if it is a
-file, in path order across mount points, as the base was when it was called (a RocksDB snapshot):
+Calls `f(path, contents)` for every file under directory `path`, or for `path` itself if it is the
+path of a file, in path order across mount points, as the base was when it was called (a RocksDB snapshot):
 what is written meanwhile, by `f` or by anyone, is not seen. One file at a time is in memory,
 unlike `scan`. Nothing if `path` is not there.
 
@@ -496,8 +590,8 @@ RocksFS.dump(fs::FS, dir::AbstractString; path="/", part_bytes=32 * 2^20, depth=
              level=3, info=nothing) -> Dict
 ```
 
-Writes the files under `path` into `dir` (a folder that does not exist or is empty), as above,
-from one snapshot; it works while the base is in use and on a read-only handle. `level` is zstd's.
+Writes the files under directory `path` into `dir` (a folder that does not exist or is empty), as
+above, from one snapshot; it works while the base is in use and on a read-only handle. `level` is zstd's.
 `info`, if given (a `Dict` that TOML can hold), is written into the manifest. The mount points under `path` are listed so
 that `load` recreates them. Returns the manifest, read back.
 
@@ -521,9 +615,11 @@ RocksFS.load(dir::AbstractString, base::AbstractString; verify=true, kwargs...) 
 A new base at `base` (a folder that does not exist, or is empty) with the files of dump `dir` and
 its mount points. With `verify`, every part is checked first. Other keyword arguments go to
 `openfs`. The files are written as SST files (in a temporary folder beside `base`) and ingested,
-so loading costs about reading the parts. The paths are checked as a batch would: valid, in order,
-none both a file and a directory, none a mount point; each part must also hold what its manifest
-entry says. The base comes back open.
+so loading costs about reading the parts. Each path is checked by its text: the path of a file,
+after the one before it. Each part must also hold what its manifest entry says. A dump written by
+1.1 can hold a path that is not the path of a file by the rules of names; `load` then throws
+`FSError(:load, path, …)` with the first such path, and the message says that 1.1 can have
+written it. The base comes back open.
 
 ### `import!`
 
@@ -540,9 +636,10 @@ files are written as SST files and ingested.
 **Not atomic**: between the removal and the ingest a reader sees the directory empty. Import into a
 directory nobody reads yet (a rebuilt project beside the one in use) and switch to it after.
 
-Errors: `path` is the root (load a new base instead), a file, or under a file; there is nothing
-to import there (the directory is left as it is); `src` is this base; a path out of place in the
-source. `ArgumentError` if `src` is a base and `path` is missing.
+Errors: `path` is the root (load a new base instead) or the path of a file; there is nothing to
+import there (the directory is left as it is); `src` is this base; a path of the source that is
+out of place, or that is not the path of a file by the rules of names (a source written by 1.1).
+`ArgumentError` if `src` is a base and `path` is missing.
 
 ### `checkpoint`
 
@@ -581,7 +678,7 @@ end
 ```
 
 The messages are stable within a version but are text for people; prefer `isfile`, `isdir`,
-`get` and `isvalidname` before the call to branching on `msg` after it. Errors from RocksDB
+`get`, `isfilename` and `isdirname` before the call to branching on `msg` after it. Errors from RocksDB
 itself (a locked base, a missing folder, a full disk) are `RocksDB.RocksDBException`, not
 `FSError`.
 
@@ -590,14 +687,19 @@ itself (a locked base, a missing folder, a full disk) are `RocksDB.RocksDBExcept
 | `op` | `msg` |
 |:--|:--|
 | any | `a path starts with '/' and does not end with one` |
-| any | `invalid component "…": letters, digits, '.', '_' and '-' only, and not '.' or '..'` |
-| `:read` | `no such file`, `is a directory` |
-| `:readdir` | `is a file, not a directory`, `no such directory` |
-| `:write` | `is a directory`, `<ancestor> is a file`, `the file system is read-only` |
-| `:rm` | `no such file or directory`, `is a directory (use recursive=true)`, `the file system is read-only` |
-| `:mount!` | `the file system is read-only`, `the root cannot be mounted`, `is already a mount point`, `<ancestor> is a file`, `is a file`, `is a directory that already exists` |
+| any | `invalid name "…": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits` |
+| any | `"…" is the name of a file (it has an extension), and it is used as a directory` |
+| one that takes a file | `is the path of a directory: the name of a file ends with a dot and an extension` |
+| one that takes a directory | `is the path of a file (its name has an extension), not of a directory` |
+| `:read` | `no such file` |
+| `:readdir` | `no such directory` |
+| `:write` | `the file system is read-only` |
+| `:rm` | `is the path of a directory (use recursive=true)`, `no such file`, `no such directory`, `the file system is read-only` |
+| `:mv` | `no such file`, `already exists (use force=true)`, `the file system is read-only` |
+| `:mount!` | `the file system is read-only`, `the root cannot be mounted`, `is already a mount point`, `is a directory that already exists` |
 | `:compact!` | `the file system is read-only` |
-| `:openfs` | `column family "…" is not a RocksFS mount point` |
+| `:openfs` | `column family "…" is not a RocksFS mount point: …` |
+| `:load`, `:import!` | `the paths are not in increasing order (after "…")`, and the errors of a path that is not the path of a file |
 
 ---
 
@@ -606,12 +708,15 @@ itself (a locked base, a missing folder, a full disk) are `RocksDB.RocksDBExcept
 ```@docs
 RocksFS
 FSError
+isfilename
+isdirname
 isvalidname
 openfs
 read(::FS, ::AbstractString)
 get(::FS, ::AbstractString, ::Any)
 isfile(::FS, ::AbstractString)
 isdir(::FS, ::AbstractString)
+ispath(::FS, ::AbstractString)
 readdir(::FS, ::AbstractString)
 scan
 filepaths
@@ -619,6 +724,7 @@ find
 glob
 write(::FS, ::AbstractString, ::Union{AbstractString,AbstractVector{UInt8}})
 rm(::FS, ::AbstractString)
+mv(::FS, ::AbstractString, ::AbstractString)
 Batch
 batch(::Function, ::FS)
 write(::Batch, ::AbstractString, ::Union{AbstractString,AbstractVector{UInt8}})
@@ -628,6 +734,7 @@ mount!
 mounts
 backup
 compact!(::FS)
+invalidpaths
 eachfile
 dump
 verify_dump

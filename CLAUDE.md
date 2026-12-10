@@ -309,6 +309,24 @@ streams). Users write `using RocksDB, RocksDB.RocksFS`. Decisions:
 - **Docs**: `docs/src/rocksfs/` (home, tutorial, reference, design),
   converted from the old Quarto manual; the internals' docstrings are on
   the design page so that `checkdocs=:all` passes.
+- **A name says its kind (1.2.0, 2026-12-10).** A file name is a stem, a
+  dot and an extension of 1 to 16 letters or digits; a directory name has
+  no dot (`isfilename`, `isdirname`; `pathkind`/`checkfile`/`checkdir`
+  check a path by its text). So a path is a file or a directory, never
+  both, without a read: a write is a `put` in a `WriteBatch`, and the
+  `Overlay` of 1.1, which checked every write against the base, is gone.
+  The one read left in a batch is for `rm` without `force` (`Staged`).
+  Reason, measured that day: the check of a new file was a seek, and a
+  seek reads the block of the next key in each SST file; with values of
+  megabytes in the same column family a block of 20,000 new files took 36
+  to 140 s instead of 3 s. Large values still belong in mount points, for
+  the walks (`readdir`, `filepaths`, `isdir`). `invalidpaths(fs)` lists
+  the paths of a base written by 1.1 that break the rule, and `mv` takes
+  its source as it is stored, to rename them. The tutorial's outputs come
+  from one real run of its blocks as a script: run them again when a
+  message changes. The notes for a program written for 1.1 are in
+  `docs/src/rocksfs/index.md` ("Incompatible changes in 1.2.0") and in
+  the README.
 
 ## Suggested follow-ups (not yet implemented)
 

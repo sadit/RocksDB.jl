@@ -25,7 +25,7 @@ using RocksDB, RocksDB.RocksFS
 
 dir = joinpath(mktempdir(), "notes")
 fs = openfs(dir)
-# RocksFS.FS("/tmp/jl_slcjGi/notes")
+# RocksFS.FS("/tmp/jl_WMJ3Jp/notes")
 ```
 
 `dir` is now an ordinary RocksDB folder (`CURRENT`, `MANIFEST-*`, `*.log`, `*.sst`, `LOCK`, ...).
@@ -38,7 +38,9 @@ writing (section 11).
 
 `write(fs, path, data)` writes a whole file and returns the number of bytes written. `data` is a
 string or a byte vector. The directories on the way (`/users`, `/users/ana`, ...) are not
-created; they exist because the file is under them.
+created; they exist because the file is under them. The name of a file ends with a dot and an
+extension (`profile.json`, `2026-12-01.md`, `avatar.bin`), and the name of a directory has no dot
+(`users`, `ana`, `notes`): section 3 has the rule.
 
 ```julia
 write(fs, "/users/ana/profile.json", """{"name": "Ana", "lang": "es"}""")    # 29
@@ -80,6 +82,7 @@ that may not be there without an exception:
 isdir(fs, "/users/ana/notes")                  # true
 isfile(fs, "/users/ana/notes")                 # false
 isfile(fs, "/users/ana/profile.json")          # true
+isdir(fs, "/users/ana/profile.json")           # false
 ispath(fs, "/users/carla")                     # false
 get(fs, "/users/carla/profile.json", nothing)  # nothing
 String(get(fs, "/users/ana/profile.json", UInt8[]))
@@ -92,44 +95,51 @@ What cannot be done throws an `FSError`, which names the operation, the path and
 read(fs, "/users/carla/profile.json")
 # ERROR: RocksFS.read("/users/carla/profile.json"): no such file
 read(fs, "/users/ana/notes")
-# ERROR: RocksFS.read("/users/ana/notes"): is a directory
+# ERROR: RocksFS.read("/users/ana/notes"): is the path of a directory: the name of a file ends with a dot and an extension
 readdir(fs, "/users/ana/profile.json")
-# ERROR: RocksFS.readdir("/users/ana/profile.json"): is a file, not a directory
+# ERROR: RocksFS.readdir("/users/ana/profile.json"): is the path of a file (its name has an extension), not of a directory
 ```
 
-A path is a file or a directory, never both. `/users/ana/notes` is a directory because files live
-under it, so it cannot be written as a file, and nothing can be written under the file
-`/users/ana/profile.json`:
+**A name says what it is.** The name of a file is a stem, a dot and an extension of 1 to 16
+letters or digits. The name of a directory has no dot. So a path is the path of a file or of a
+directory by its text, never both, and RocksFS reads nothing to know which: `/users/ana/notes`
+can only be a directory, and nothing can be under `/users/ana/profile.json`. A file needs an
+extension, also a `README`:
 
 ```julia
 write(fs, "/users/ana/notes", "a file where a directory is")
-# ERROR: RocksFS.write("/users/ana/notes"): is a directory
-write(fs, "/users/ana/profile.json/extra", "a file under a file")
-# ERROR: RocksFS.write("/users/ana/profile.json/extra"): /users/ana/profile.json is a file
+# ERROR: RocksFS.write("/users/ana/notes"): is the path of a directory: the name of a file ends with a dot and an extension
+write(fs, "/users/ana/profile.json/extra.txt", "a file under a file")
+# ERROR: RocksFS.write("/users/ana/profile.json/extra.txt"): "profile.json" is the name of a file (it has an extension), and it is used as a directory
+write(fs, "/users/ana/README", "a file without an extension")
+# ERROR: RocksFS.write("/users/ana/README"): is the path of a directory: the name of a file ends with a dot and an extension
 ```
 
-Paths start with `/`, and each component uses only letters, digits, `.`, `_` and `-`:
+Paths start with `/`, and each name uses only letters, digits, `.`, `_` and `-`:
 
 ```julia
-write(fs, "users/ana/x", "no leading slash")
-# ERROR: RocksFS.write("users/ana/x"): a path starts with '/' and does not end with one
+write(fs, "users/ana/x.md", "no leading slash")
+# ERROR: RocksFS.write("users/ana/x.md"): a path starts with '/' and does not end with one
 write(fs, "/users/ana/my notes.md", "a space")
-# ERROR: RocksFS.write("/users/ana/my notes.md"): invalid component "my notes.md": letters, digits, '.', '_' and '-' only, and not '.' or '..'
+# ERROR: RocksFS.write("/users/ana/my notes.md"): invalid name "my notes.md": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits
 write(fs, "/users/ana/../luis/profile.json", "dot-dot")
-# ERROR: RocksFS.write("/users/ana/../luis/profile.json"): invalid component "..": letters, digits, '.', '_' and '-' only, and not '.' or '..'
+# ERROR: RocksFS.write("/users/ana/../luis/profile.json"): invalid name "..": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits
 ```
 
-When a component comes from outside (a user name, a token in a URL), check it with
-`isvalidname` before you build the path, and answer "not found" or "invalid" yourself instead of
+When a name comes from outside (a user name, a token in a URL), check it with `isdirname` or
+`isfilename` before you build the path, and answer "not found" or "invalid" yourself instead of
 letting the `FSError` reach the visitor:
 
 ```julia
-isvalidname("2026-12-01.md")    # true
-isvalidname("my notes.md")      # false
-isvalidname("..")               # false
+isfilename("2026-12-01.md")     # true
+isfilename("my notes.md")       # false
+isfilename("notes")             # false
+isdirname("ana")                # true
+isdirname("ana.b")              # false
+isdirname("..")                 # false
 
 name = "ana"
-isvalidname(name) ? "/users/$name/profile.json" : nothing    # "/users/ana/profile.json"
+isdirname(name) ? "/users/$name/profile.json" : nothing    # "/users/ana/profile.json"
 ```
 
 ---
@@ -164,7 +174,7 @@ glob(fs, "/users/*/notes/2026-12-*.md")     # by path pattern; ** for any number
 
 ---
 
-## 5. Overwriting
+## 5. Overwriting and moving
 
 Writing an existing file replaces its contents. There is no append: read, change and write back
 (and if two tasks may do this at once, do it under the lock, section 8).
@@ -174,23 +184,33 @@ write(fs, "/users/ana/profile.json", """{"name": "Ana", "lang": "en"}""")    # 2
 read(fs, "/users/ana/profile.json", String)    # "{\"name\": \"Ana\", \"lang\": \"en\"}"
 ```
 
+`mv(fs, src, dst)` moves a file to another path in one atomic write. It refuses to replace a file
+unless `force=true`:
+
+```julia
+mv(fs, "/users/ana/avatar.bin", "/users/ana/photo.bin")
+readdir(fs, "/users/ana")                      # ["notes", "photo.bin", "profile.json"]
+mv(fs, "/users/ana/photo.bin", "/users/ana/profile.json")
+# ERROR: RocksFS.mv("/users/ana/profile.json"): already exists (use force=true)
+```
+
 ---
 
 ## 6. Removing
 
-`rm(fs, path)` removes a file. A directory needs `recursive=true`, which removes everything
-under it at once. A missing path is an error unless `force=true`:
+`rm(fs, path)` removes a file. The path of a directory needs `recursive=true`, which removes
+everything under it at once. A path that is not there is an error unless `force=true`:
 
 ```julia
-rm(fs, "/users/ana/avatar.bin")
+rm(fs, "/users/ana/photo.bin")
 
 rm(fs, "/users/ana/notes")
-# ERROR: RocksFS.rm("/users/ana/notes"): is a directory (use recursive=true)
+# ERROR: RocksFS.rm("/users/ana/notes"): is the path of a directory (use recursive=true)
 rm(fs, "/users/ana/notes"; recursive=true)
 readdir(fs, "/users/ana")                      # ["profile.json"]
 
 rm(fs, "/users/carla"; recursive=true)
-# ERROR: RocksFS.rm("/users/carla"): no such file or directory
+# ERROR: RocksFS.rm("/users/carla"): no such directory
 rm(fs, "/users/carla"; recursive=true, force=true)    # nothing, and no error
 ```
 
@@ -203,7 +223,7 @@ isdir(fs, "/users/luis")       # false
 ```
 
 There is no `mkdir`, and no empty directory to keep a name reserved. If you need a directory to
-show up before it has content, write a small file in it (a `README`, a `.keep`, a
+show up before it has content, write a small file in it (a `README.md`, a `keep.txt`, a
 `meta.json`).
 
 ---
@@ -224,15 +244,28 @@ r                                        # :created
 readdir(fs, "/users/luis/notes")         # ["2026-12-03.md", "2026-12-04.md"]
 ```
 
-If one operation fails its check, nothing of the batch is written. Here the first write is
-fine, the second is not, and Carla's profile does not appear:
+A write reads nothing from the base: the text of a path says that it is the path of a file. So a
+batch of writes costs what RocksDB's own batch costs. One thing can fail when the batch is
+applied: a removal without `force` of a path that is not there. Then nothing of the batch is
+written. Here the first write is fine, the removal is not, and Carla's profile does not appear:
 
 ```julia
 batch(fs) do b
     write(b, "/users/carla/profile.json", """{"name": "Carla"}""")
-    write(b, "/users/luis", "but /users/luis is a directory")
+    rm(b, "/users/carla/old-profile.json")
 end
-# ERROR: RocksFS.write("/users/luis"): is a directory
+# ERROR: RocksFS.rm("/users/carla/old-profile.json"): no such file
+ispath(fs, "/users/carla")               # false
+```
+
+A path that is not the path of a file fails earlier, when it is staged, inside the block:
+
+```julia
+batch(fs) do b
+    write(b, "/users/carla/profile.json", """{"name": "Carla"}""")
+    write(b, "/users/carla/notes", "the path of a directory")
+end
+# ERROR: RocksFS.write("/users/carla/notes"): is the path of a directory: the name of a file ends with a dot and an extension
 ispath(fs, "/users/carla")               # false
 ```
 
@@ -259,32 +292,34 @@ seen_inside                                       # false
 isfile(fs, "/users/carla/profile.json")          # true
 ```
 
-Each operation is checked against the base *and the operations before it in the batch*. This
-makes it possible to replace a directory by a file of the same name, which takes two steps that
-cannot be done in the other order and would leave a gap if done separately:
+The operations are applied in the order in which they were staged. A write staged after a
+recursive removal survives it, which replaces the contents of a directory in one step, without a
+moment in which the directory is empty:
 
 ```julia
-write(fs, "/users/luis/notes", "all of Luis's notes in one file")
-# ERROR: RocksFS.write("/users/luis/notes"): is a directory
-
 batch(fs) do b
     rm(b, "/users/luis/notes"; recursive=true)
-    write(b, "/users/luis/notes", "all of Luis's notes in one file")
+    write(b, "/users/luis/notes/all.md", "all of Luis's notes in one file")
 end
-isfile(fs, "/users/luis/notes")                  # true
-read(fs, "/users/luis/notes", String)            # "all of Luis's notes in one file"
+readdir(fs, "/users/luis/notes")                 # ["all.md"]
 ```
 
-The check also sees what the batch created. After staging `/users/carla/drafts/1.md`,
-`/users/carla/drafts` is a directory for the rest of the batch:
+A removal without `force` counts what the batch did before it. A file that the batch wrote can be
+removed by it, and a file under a directory that the batch emptied is not there any more:
 
 ```julia
 batch(fs) do b
     write(b, "/users/carla/drafts/1.md", "one")
-    write(b, "/users/carla/drafts", "the batch already made this a directory")
+    rm(b, "/users/carla/drafts/1.md")            # written by this batch
 end
-# ERROR: RocksFS.write("/users/carla/drafts"): is a directory
 ispath(fs, "/users/carla/drafts")                # false
+
+batch(fs) do b
+    rm(b, "/users/luis/notes"; recursive=true)
+    rm(b, "/users/luis/notes/all.md")            # removed by the line above
+end
+# ERROR: RocksFS.rm("/users/luis/notes/all.md"): no such file
+readdir(fs, "/users/luis/notes")                 # ["all.md"]
 ```
 
 Stage the operations on `b`. A `write(fs, ...)` inside the block is a separate batch of its own:
@@ -300,7 +335,7 @@ increase it 100 times each:
 
 ```julia
 Threads.nthreads()                       # 4
-write(fs, "/users/ana/visits", "0")      # 1
+write(fs, "/users/ana/visits.txt", "0")  # 1
 
 function bump!(fs, path)
     lock(fs) do
@@ -312,13 +347,13 @@ end
 
 @sync for t in 1:8
     Threads.@spawn for i in 1:100
-        bump!(fs, "/users/ana/visits")
+        bump!(fs, "/users/ana/visits.txt")
     end
 end
-read(fs, "/users/ana/visits", String)    # "800"
+read(fs, "/users/ana/visits.txt", String)    # "800"
 ```
 
-The same loop without `lock(fs) do ... end` ended at `"101"` in this run: most increments read a
+The same loop without `lock(fs) do ... end` ended at `"103"` in this run: most increments read a
 value that another task was about to replace. (The number changes from run to run.)
 
 `lock(f, fs)` runs `f()` holding the lock that every write of `fs` takes, so the writes inside it
@@ -326,15 +361,15 @@ value that another task was about to replace. (The number changes from run to ru
 other common case: check that it exists, then consume it and record its use, in one batch:
 
 ```julia
-write(fs, "/invites/k7Qx2", """{"for": "carla"}""")
+write(fs, "/invites/k7Qx2.json", """{"for": "carla"}""")
 
 function redeem!(fs, token)
-    isvalidname(token) || return false
+    isdirname(token) || return false
     lock(fs) do
-        isfile(fs, "/invites/$token") || return false
+        isfile(fs, "/invites/$token.json") || return false
         batch(fs) do b
-            rm(b, "/invites/$token")
-            write(b, "/users/carla/invited-with", token)
+            rm(b, "/invites/$token.json")
+            write(b, "/users/carla/invited-with.txt", token)
         end
         true
     end
@@ -343,7 +378,7 @@ end
 redeem!(fs, "k7Qx2")                             # true
 redeem!(fs, "k7Qx2")                             # false
 redeem!(fs, "../users")                          # false
-read(fs, "/users/carla/invited-with", String)    # "k7Qx2"
+read(fs, "/users/carla/invited-with.txt", String)    # "k7Qx2"
 ```
 
 The lock serializes the tasks of one process. It does nothing across processes, and it does not
@@ -378,22 +413,22 @@ length(read(fs, "/blobs/ana/photo-001.bin"))     # 100000
 readdir(fs, "/blobs/ana")                        # ["photo-001.bin"]
 first.(scan(fs, "/"))
 # ["/blobs/ana/photo-001.bin", "/users/ana/photos.json", "/users/ana/profile.json",
-#  "/users/ana/visits", "/users/carla/invited-with", "/users/carla/profile.json",
-#  "/users/luis/notes", "/users/luis/profile.json"]
+#  "/users/ana/visits.txt", "/users/carla/invited-with.txt", "/users/carla/profile.json",
+#  "/users/luis/notes/all.md", "/users/luis/profile.json"]
 ```
 
-An existing directory cannot be mounted, a mount point cannot become a file, and removing what
-is inside a mount leaves the mount point in place:
+An existing directory cannot be mounted, a mount point is the path of a directory, and removing
+what is inside a mount leaves the mount point in place:
 
 ```julia
 mount!(fs, "/users")
 # ERROR: RocksFS.mount!("/users"): is a directory that already exists
 write(fs, "/blobs", "a mount point is a directory")
-# ERROR: RocksFS.write("/blobs"): is a directory
+# ERROR: RocksFS.write("/blobs"): is the path of a directory: the name of a file ends with a dot and an extension
 
 rm(fs, "/blobs/ana"; recursive=true)
 (isdir(fs, "/blobs"), readdir(fs, "/blobs"))     # (true, String[])
-fs                                               # RocksFS.FS("/tmp/jl_slcjGi/notes", mounts: /blobs)
+fs                                               # RocksFS.FS("/tmp/jl_WMJ3Jp/notes", mounts: /blobs)
 ```
 
 There is no `unmount`. Plan the mounts when you design the tree; the usual place to call
@@ -412,7 +447,7 @@ close(fs)
 isopen(fs)                                       # false
 
 openfs(dir) do fs
-    (mounts(fs), readdir(fs, "/users"), read(fs, "/users/ana/visits", String))
+    (mounts(fs), readdir(fs, "/users"), read(fs, "/users/ana/visits.txt", String))
 end
 # (["/blobs"], ["ana", "carla", "luis"], "800")
 ```
@@ -439,7 +474,7 @@ holds it:
 # process 2
 using RocksDB, RocksDB.RocksFS
 ro = openfs(dir; readonly=true)       # dir: the same folder
-# RocksFS.FS("/tmp/jl_slcjGi/notes", read-only, mounts: /blobs)
+# RocksFS.FS("/tmp/jl_WMJ3Jp/notes", read-only, mounts: /blobs)
 readdir(ro, "/users/ana/notes")       # ["2026-12-05.md"]
 ```
 
@@ -472,7 +507,7 @@ A second writer is refused by RocksDB itself while process 1 has the base open:
 ```julia
 # process 2
 openfs(dir)
-# ERROR: RocksDBException: IO error: While lock file: /tmp/jl_slcjGi/notes/LOCK: Resource temporarily unavailable
+# ERROR: RocksDBException: IO error: While lock file: /tmp/jl_WMJ3Jp/notes/LOCK: Resource temporarily unavailable
 ```
 
 Opening a read-only handle costs a few milliseconds per open (25 ms to open, read a session and
@@ -534,10 +569,10 @@ for i in 1:2000
     write(fs, "/blobs/tmp/$(lpad(i, 4, '0')).bin", rand(UInt8, 10_000))
 end
 rm(fs, "/blobs/tmp"; recursive=true)
-dirbytes(dir)                                    # 20285644
+dirbytes(dir)                                    # 20264993
 
 compact!(fs)
-dirbytes(dir)                                    # 221572
+dirbytes(dir)                                    # 200351
 
 close(fs)
 ```
@@ -584,3 +619,35 @@ close(copy); close(fs)
 
 The same files always give the same parts, byte for byte, and between two dumps of a tree only
 the parts near what changed differ: compare the manifests to know which parts to send.
+
+---
+
+## 15. A base written by RocksFS 1.1
+
+Until version 1.1 a name could be a file or a directory whatever its form, so a base written by
+1.1 can hold files without an extension, or under a directory whose name has a dot. Version 1.2
+opens such a base, and its walks (`readdir`, `filepaths`, `scan`) still list those files, but a
+file with such a path cannot be read or written by it. `invalidpaths` lists them, and `mv` takes
+its source as it is stored, so it gives each one a valid path. Here two files are written with
+RocksDB directly, as 1.1 would have stored them:
+
+```julia
+old = openfs(joinpath(dir, "old"))
+put!(old.db, "/users/ana/visits", "800")                           # no extension
+put!(old.db, "/users/ana/notes.d/2026-12-01.md", "# Monday")       # under a directory with a dot
+write(old, "/users/ana/profile.json", "{}")
+
+invalidpaths(old)             # ["/users/ana/notes.d/2026-12-01.md", "/users/ana/visits"]
+read(old, "/users/ana/visits", String)
+# ERROR: RocksFS.read("/users/ana/visits"): is the path of a directory: the name of a file ends with a dot and an extension
+
+mv(old, "/users/ana/visits", "/users/ana/visits.txt")
+mv(old, "/users/ana/notes.d/2026-12-01.md", "/users/ana/notes/2026-12-01.md")
+invalidpaths(old)             # String[]
+filepaths(old)
+# ["/users/ana/notes/2026-12-01.md", "/users/ana/profile.json", "/users/ana/visits.txt"]
+close(old)
+```
+
+`RocksFS.load` and `import!` refuse a dump or a base that holds such a path, and the error names
+the first one: rename in the base first, then dump it again.

@@ -6,15 +6,50 @@ import Tar
 tmp() = joinpath(mktempdir(), "fs")
 
 @testset "RocksFS (tier 3)" begin
-    @testset "paths" begin
-        @test isvalidname("account.json") && isvalidname("u_01-JE.x")
-        @test !isvalidname("") && !isvalidname(".") && !isvalidname("..") && !isvalidname("a/b")
-        @test !isvalidname("año") && !isvalidname("a b") && isvalidname(repeat("a", 300))      # no length cap
-        @test !isvalidname("abc\n") && !isvalidname("a\nb")                     # a final newline is not a name
+    @testset "names and paths" begin
+        # a file name: a stem, a dot and an extension of 1 to 16 letters or digits
+        @test isfilename("account.json") && isfilename("001.json") && isfilename("a.b.txt") && isfilename("u_01-JE.x")
+        @test isfilename("v.f32") && isfilename("a." * repeat("x", 16)) && isfilename(repeat("a", 300) * ".md")   # no cap on the stem
+        @test !isfilename("account") && !isfilename(".json") && !isfilename("v1.") && !isfilename("a.b_c")
+        @test !isfilename("a." * repeat("x", 17)) && !isfilename(".") && !isfilename("..") && !isfilename("")
+        @test !isfilename("a.json\n") && !isfilename("año.json") && !isfilename("a b.json") && !isfilename("a/b.json")
+        # a directory name: no dot
+        @test isdirname("users") && isdirname("u_01-JE") && isdirname("001") && isdirname(repeat("a", 300))
+        @test !isdirname("users.d") && !isdirname("") && !isdirname(".") && !isdirname("..") && !isdirname("a/b")
+        @test !isdirname("año") && !isdirname("a b") && !isdirname("abc\n") && !isdirname("a\nb")
+        # a name is one or the other, and a name with a dot that is not a file name is nothing
+        @test isvalidname("account.json") && isvalidname("users")
+        @test !isvalidname("v1.") && !isvalidname(".json") && !isvalidname("a.b_c") && !isvalidname(".") && !isvalidname("..")
+        @test all(n -> isvalidname(n) == (isfilename(n) || isdirname(n)) && !(isfilename(n) && isdirname(n)),
+                  ("a", "a.b", "a.", ".a", "a.b.c", "a-b", "a_b.c-d", ""))
         openfs(tmp()) do fs
-            for bad in ("", "a", "/a/", "//a", "/a//b", "/a/../b", "/a/./b", "/a b", "/ñ", "/abc\n", "/a\n/b")
+            for bad in ("", "a.txt", "/a.txt/", "//a.txt", "/a//b.txt", "/a/../b.txt", "/a/./b.txt", "/a b.txt", "/ñ.txt",
+                        "/abc.txt\n", "/a\n/b.txt", "/a/v1.", "/a/.json", "/a/b." * repeat("x", 17))
                 @test_throws FSError write(fs, bad, "x")
+                @test_throws FSError isfile(fs, bad)
+                @test_throws FSError isdir(fs, bad)
             end
+            # the path of a file: every name but the last is a directory name, and the last is a file name
+            @test_throws FSError write(fs, "/a", "x")                    # the path of a directory
+            @test_throws FSError write(fs, "/a/b", "x")
+            @test_throws FSError write(fs, "/", "x")
+            @test_throws FSError write(fs, "/a.d/b.txt", "x")            # a file name used as a directory
+            @test_throws FSError isdir(fs, "/a.d/b")
+            @test readdir(fs) == String[]                                # nothing was written
+            # each function with a path of the other kind
+            write(fs, "/d/f.txt", "x")
+            @test !isfile(fs, "/d") && !isdir(fs, "/d/f.txt") && ispath(fs, "/d") && ispath(fs, "/d/f.txt")
+            @test_throws FSError read(fs, "/d")
+            @test_throws FSError get(fs, "/d", nothing)
+            @test_throws FSError readdir(fs, "/d/f.txt")
+            @test_throws FSError scan(fs, "/d/f.txt")
+            @test_throws FSError mount!(fs, "/m.txt")
+            @test_throws FSError rm(fs, "/d")                            # a directory needs recursive
+            @test_throws FSError rm(fs, "/nothing"; force=true)          # also one that is not there, and with force
+            @test_throws FSError RocksFS.dump(fs, joinpath(mktempdir(), "d"); path="/d/f.txt")
+            @test filepaths(fs, "/d/f.txt") == ["/d/f.txt"] && filepaths(fs, "/d/g.txt") == String[]
+            rm(fs, "/d/f.txt"; recursive=true)                           # recursive on a file is the file
+            @test !ispath(fs, "/d")
         end
     end
 
@@ -24,152 +59,172 @@ tmp() = joinpath(mktempdir(), "fs")
             @test isdir(fs, "/") && !isfile(fs, "/")
             @test write(fs, "/users/u1/account.json", "{\"a\":1}") == 7
             write(fs, "/users/u1/sessions/s1/session.json", "S")
-            write(fs, "/users/u1/sessions/s1/steps/001", "one")
-            write(fs, "/users/u1/sessions/s1/steps/002", UInt8[0x00, 0xff])
+            write(fs, "/users/u1/sessions/s1/steps/001.txt", "one")
+            write(fs, "/users/u1/sessions/s1/steps/002.bin", UInt8[0x00, 0xff])
             write(fs, "/users/u2/account.json", "{}")
-            write(fs, "/users-x", "sorts between /users and /users/")    # '-' < '/'
-            write(fs, "/users.y", "so does this")
-            write(fs, "/zz", "last")
+            write(fs, "/users-x/a.txt", "sorts between /users and /users/")    # '-' < '/'
+            write(fs, "/users.txt", "so does this")                            # '.' < '/'
+            write(fs, "/zz.txt", "last")
             @test read(fs, "/users/u1/account.json", String) == "{\"a\":1}"
-            @test read(fs, "/users/u1/sessions/s1/steps/002") == UInt8[0x00, 0xff]
-            @test get(fs, "/nope", nothing) === nothing
-            @test get(fs, "/zz", nothing) == Vector{UInt8}("last")
-            @test_throws FSError read(fs, "/nope")
+            @test read(fs, "/users/u1/sessions/s1/steps/002.bin") == UInt8[0x00, 0xff]
+            @test get(fs, "/nope.txt", nothing) === nothing
+            @test get(fs, "/zz.txt", nothing) == Vector{UInt8}("last")
+            @test_throws FSError read(fs, "/nope.txt")
             @test_throws FSError read(fs, "/users")
-            @test isfile(fs, "/zz") && !isdir(fs, "/zz")
+            @test isfile(fs, "/zz.txt") && !isdir(fs, "/zz.txt")
             @test isdir(fs, "/users") && !isfile(fs, "/users") && ispath(fs, "/users")
-            @test isdir(fs, "/users/u1/sessions") && !ispath(fs, "/users/u3")
-            @test readdir(fs) == ["users", "users-x", "users.y", "zz"]
+            @test isdir(fs, "/users/u1/sessions") && !ispath(fs, "/users/u3") && !ispath(fs, "/users/u3/account.json")
+            @test readdir(fs) == ["users", "users-x", "users.txt", "zz.txt"]
             @test readdir(fs, "/users") == ["u1", "u2"]
             @test readdir(fs, "/users/u1") == ["account.json", "sessions"]
             @test readdir(fs, "/users/u1/sessions/s1/steps"; join=true) ==
-                  ["/users/u1/sessions/s1/steps/001", "/users/u1/sessions/s1/steps/002"]
-            @test_throws FSError readdir(fs, "/zz")
+                  ["/users/u1/sessions/s1/steps/001.txt", "/users/u1/sessions/s1/steps/002.bin"]
+            @test_throws FSError readdir(fs, "/zz.txt")
             @test_throws FSError readdir(fs, "/nope")
             s = scan(fs, "/users/u1/sessions/s1")
-            @test first.(s) == ["/users/u1/sessions/s1/session.json", "/users/u1/sessions/s1/steps/001",
-                                "/users/u1/sessions/s1/steps/002"]
+            @test first.(s) == ["/users/u1/sessions/s1/session.json", "/users/u1/sessions/s1/steps/001.txt",
+                                "/users/u1/sessions/s1/steps/002.bin"]
             @test String(s[2].second) == "one"
             @test scan(fs, "/nothing/here") == Pair{String,Vector{UInt8}}[]
             @test length(scan(fs)) == 8
 
-            # a path is a file or a directory, never both
-            @test_throws FSError write(fs, "/users/u1", "x")
-            @test_throws FSError write(fs, "/zz/child", "x")
-            @test_throws FSError write(fs, "/", "x")
+            # a file and a directory can have the same stem: their names differ, so they are two paths
+            write(fs, "/users/u1.json", "beside the directory /users/u1")
+            @test isfile(fs, "/users/u1.json") && isdir(fs, "/users/u1") && readdir(fs, "/users") == ["u1", "u1.json", "u2"]
+            rm(fs, "/users/u1.json")
 
             # overwrite
-            write(fs, "/zz", "new")
-            @test read(fs, "/zz", String) == "new"
+            write(fs, "/zz.txt", "new")
+            @test read(fs, "/zz.txt", String) == "new"
 
             # removal
             @test_throws FSError rm(fs, "/users/u1")                     # a directory needs recursive
-            @test_throws FSError rm(fs, "/nope")
-            rm(fs, "/nope"; force=true)
-            rm(fs, "/users/u1/sessions/s1/steps/001")
-            @test readdir(fs, "/users/u1/sessions/s1/steps") == ["002"]
+            @test_throws FSError rm(fs, "/nope.txt")
+            @test_throws FSError rm(fs, "/nope"; recursive=true)
+            rm(fs, "/nope.txt"; force=true)
+            rm(fs, "/nope"; recursive=true, force=true)
+            rm(fs, "/users/u1/sessions/s1/steps/001.txt")
+            @test readdir(fs, "/users/u1/sessions/s1/steps") == ["002.bin"]
             rm(fs, "/users/u1"; recursive=true)
             @test readdir(fs, "/users") == ["u2"]
-            @test readdir(fs) == ["users", "users-x", "users.y", "zz"]   # the neighbours of the prefix stay
+            @test readdir(fs) == ["users", "users-x", "users.txt", "zz.txt"]   # the neighbours of the prefix stay
             rm(fs, "/users/u2/account.json")
             @test !isdir(fs, "/users")                                 # empty directories do not exist
-            @test readdir(fs) == ["users-x", "users.y", "zz"]
-            write(fs, "/users", "now a file")                          # so the name is free
-            @test isfile(fs, "/users")
+            @test readdir(fs) == ["users-x", "users.txt", "zz.txt"]
+
+            # mv: one atomic write
+            mv(fs, "/zz.txt", "/moved/zz.txt")
+            @test !isfile(fs, "/zz.txt") && read(fs, "/moved/zz.txt", String) == "new"
+            @test_throws FSError mv(fs, "/zz.txt", "/again.txt")        # no such file
+            @test_throws FSError mv(fs, "/users.txt", "/moved/zz.txt")  # the destination exists
+            @test_throws FSError mv(fs, "/users.txt", "/moved")         # the destination is the path of a file
+            mv(fs, "/users.txt", "/moved/zz.txt"; force=true)
+            @test read(fs, "/moved/zz.txt", String) == "so does this" && !isfile(fs, "/users.txt")
+            mv(fs, "/moved/zz.txt", "/moved/zz.txt")                    # onto itself: nothing
+            @test read(fs, "/moved/zz.txt", String) == "so does this"
         end
     end
 
     @testset "batches" begin
         openfs(tmp()) do fs
             r = batch(fs) do b
-                write(b, "/a/1", "x")
-                write(b, "/a/2", "y")
-                write(b, "/b", "z")
+                write(b, "/a/1.txt", "x")
+                write(b, "/a/2.txt", "y")
+                write(b, "/b.txt", "z")
                 :done
             end
-            @test r === :done && readdir(fs, "/a") == ["1", "2"]
+            @test r === :done && readdir(fs, "/a") == ["1.txt", "2.txt"]
 
-            # a failing check writes nothing
+            # a path that is not the path of a file fails when it is staged, and the batch writes nothing
             @test_throws FSError batch(fs) do b
-                write(b, "/c", "fine")
-                write(b, "/a", "but /a is a directory")
+                write(b, "/c.txt", "fine")
+                write(b, "/a", "but /a is the path of a directory")
             end
-            @test !ispath(fs, "/c")
+            @test !ispath(fs, "/c.txt")
+            @test_throws FSError batch(fs) do b
+                write(b, "/c.txt", "fine")
+                rm(b, "/a")                                 # the path of a directory, without recursive
+            end
+            @test !ispath(fs, "/c.txt")
             # an exception inside f writes nothing
             @test_throws ErrorException batch(fs) do b
-                write(b, "/c", "fine")
+                write(b, "/c.txt", "fine")
                 error("boom")
             end
-            @test !ispath(fs, "/c")
+            @test !ispath(fs, "/c.txt")
 
-            # the checks see what the batch did before
+            # a removal without force of what is not there fails when the batch is applied, and nothing is written
+            @test_throws FSError batch(fs) do b
+                write(b, "/c.txt", "fine")
+                rm(b, "/nope.txt")
+            end
+            @test_throws FSError batch(fs) do b
+                write(b, "/c.txt", "fine")
+                rm(b, "/nope"; recursive=true)
+            end
+            @test !ispath(fs, "/c.txt")
+            # it sees what the batch did before
+            batch(fs) do b
+                write(b, "/c.txt", "written and removed in one batch")
+                rm(b, "/c.txt")
+                write(b, "/d/1.txt", "x")
+                rm(b, "/d"; recursive=true)
+            end
+            @test !ispath(fs, "/c.txt") && !ispath(fs, "/d")
+            @test_throws FSError batch(fs) do b
+                rm(b, "/a/1.txt")
+                rm(b, "/a/1.txt")                           # removed by this batch
+            end
+            @test_throws FSError batch(fs) do b
+                rm(b, "/a"; recursive=true)
+                rm(b, "/a/2.txt")                           # under a directory this batch emptied
+            end
+            @test_throws FSError batch(fs) do b
+                rm(b, "/a/1.txt")
+                rm(b, "/a/2.txt")
+                rm(b, "/a"; recursive=true)                 # every file of it removed by this batch
+            end
+            @test_throws FSError batch(fs) do b
+                rm(b, "/a"; recursive=true)
+                rm(b, "/a"; recursive=true)
+            end
+            @test readdir(fs, "/a") == ["1.txt", "2.txt"]   # none of those batches wrote
             batch(fs) do b
                 rm(b, "/a"; recursive=true)
-                write(b, "/a", "a file now")
+                write(b, "/a/3.txt", "after the removal")
+                rm(b, "/a/3.txt")                           # written by this batch after the directory was emptied
+                write(b, "/a/4.txt", "stays")
+                rm(b, "/a"; recursive=true)                 # there again: /a/4.txt
+                write(b, "/a/5.txt", "stays")
             end
-            @test isfile(fs, "/a") && read(fs, "/a", String) == "a file now"
+            @test readdir(fs, "/a") == ["5.txt"]
+            # with force, what is not there is not an error
             batch(fs) do b
-                rm(b, "/a")
-                write(b, "/a/again", "a directory again")
+                rm(b, "/nope.txt"; force=true)
+                rm(b, "/nope"; recursive=true, force=true)
             end
-            @test readdir(fs, "/a") == ["again"]
-            @test_throws FSError batch(fs) do b
-                write(b, "/d/x", "1")
-                write(b, "/d", "2")
-            end
-            @test_throws FSError batch(fs) do b
-                write(b, "/e", "1")
-                write(b, "/e/x", "2")
-            end
-            # removing each file of a directory frees its name in the same batch
-            write(fs, "/f/1", "x")
-            batch(fs) do b
-                rm(b, "/f/1")
-                write(b, "/f", "file")
-            end
-            @test isfile(fs, "/f")
             # writes after a recursive removal survive it
-            write(fs, "/g/old", "x")
+            write(fs, "/g/old.txt", "x")
             batch(fs) do b
                 rm(b, "/g"; recursive=true)
-                write(b, "/g/new", "y")
+                write(b, "/g/new.txt", "y")
             end
-            @test readdir(fs, "/g") == ["new"]
-            # what the batch writes and takes back counts per directory
+            @test readdir(fs, "/g") == ["new.txt"]
+            # the operations are applied in order: the last write of a path wins
             batch(fs) do b
-                write(b, "/h/1", "x")
-                rm(b, "/h/1")
-                write(b, "/h", "file")                      # /h has nothing under it any more
+                write(b, "/i/a/1.txt", "x")
+                write(b, "/i/a/2.txt", "y")
+                write(b, "/i/a/2.txt", "z")
+                rm(b, "/i/a/1.txt"; force=true)
             end
-            @test isfile(fs, "/h")
-            batch(fs) do b
-                write(b, "/i/a/1", "x")
-                write(b, "/i/a/2", "y")
-                write(b, "/i/a/2", "z")                     # written twice, counted once
-                rm(b, "/i/a"; recursive=true)
-                write(b, "/i/a", "file")
-            end
-            @test isfile(fs, "/i/a") && readdir(fs, "/i") == ["a"]
-            @test_throws FSError batch(fs) do b
-                write(b, "/k/a/1", "x")
-                write(b, "/k/a/2", "y")
-                rm(b, "/k/a/1")
-                write(b, "/k/a", "still a directory: /k/a/2")
-            end
-            # a fact about the base read once is not reused after the batch changes it
-            write(fs, "/l/1", "x")
-            @test_throws FSError batch(fs) do b
-                write(b, "/l/2", "y")                       # /l: not a file in the base
-                rm(b, "/l"; recursive=true)
-                write(b, "/l", "a file now")
-                write(b, "/l/3", "z")                       # /l is a file of this batch
-            end
-            @test readdir(fs, "/l") == ["1"]
-            # a large batch: every write checked, in about linear time
+            @test readdir(fs, "/i/a") == ["2.txt"] && read(fs, "/i/a/2.txt", String) == "z"
+            # a large batch of new files beside large values
+            write(fs, "/big/blobs/0001.bin", rand(UInt8, 4 * 2^20))
+            write(fs, "/big/docid.bin", rand(UInt8, 4 * 2^20))
             t = @elapsed batch(fs) do b
                 for i in 1:20_000
-                    write(b, "/big/rows/" * lpad(i, 9, '0'), "r")
-                    write(b, "/big/docid/d" * string(i ÷ 3) * "/" * lpad(i, 9, '0'), "")
+                    write(b, "/big/rows/" * lpad(i, 9, '0') * ".json", "r")
+                    write(b, "/big/docid/d" * string(i ÷ 3) * "/" * lpad(i, 9, '0') * ".id", "")
                 end
             end
             @test length(readdir(fs, "/big/rows")) == 20_000 && length(readdir(fs, "/big/docid")) == 6_667
@@ -182,64 +237,71 @@ tmp() = joinpath(mktempdir(), "fs")
         openfs(dir) do fs
             write(fs, "/users/u1/account.json", "{}")
             @test_throws FSError mount!(fs, "/users")                 # already exists
-            @test_throws FSError mount!(fs, "/users/u1/account.json/v")
+            @test_throws FSError mount!(fs, "/users/u1/account.json/v")   # a file name used as a directory
+            @test_throws FSError mount!(fs, "/vectors.d")                 # a mount point is a directory
             mount!(fs, "/vectors")
             mount!(fs, "/users/u1/apps/rma/collections"; compression=:zstd)
             @test mounts(fs) == ["/users/u1/apps/rma/collections", "/vectors"]
             @test isdir(fs, "/vectors") && readdir(fs, "/vectors") == String[]
             @test "vectors" in readdir(fs)
             @test readdir(fs, "/users/u1") == ["account.json", "apps"]
-            write(fs, "/vectors/a/1", UInt8[1, 2, 3])
+            write(fs, "/vectors/a/1.bin", UInt8[1, 2, 3])
             write(fs, "/users/u1/apps/rma/collections/notes/doc.md", "# Hi")
-            @test read(fs, "/vectors/a/1") == UInt8[1, 2, 3]
+            @test read(fs, "/vectors/a/1.bin") == UInt8[1, 2, 3]
             @test readdir(fs, "/users/u1/apps/rma/collections") == ["notes"]
             @test first.(scan(fs, "/users/u1")) ==
                   ["/users/u1/account.json", "/users/u1/apps/rma/collections/notes/doc.md"]
             @test_throws FSError write(fs, "/vectors", "x")
             # inside its family the keys are relative to the mount point
             cf = fs.db.column_families["/vectors"]
-            @test String(get(fs.db, "/a/1"; cf)) == "\x01\x02\x03"
-            @test get(fs.db, "/vectors/a/1") === nothing
+            @test String(get(fs.db, "/a/1.bin"; cf)) == "\x01\x02\x03"
+            @test get(fs.db, "/vectors/a/1.bin") === nothing
             # a batch across mounts is atomic
             batch(fs) do b
-                write(b, "/vectors/a/2", "v")
+                write(b, "/vectors/a/2.bin", "v")
                 write(b, "/users/u1/meta/x.json", "m")
             end
-            @test isfile(fs, "/vectors/a/2") && isfile(fs, "/users/u1/meta/x.json")
+            @test isfile(fs, "/vectors/a/2.bin") && isfile(fs, "/users/u1/meta/x.json")
             # removing a tree removes what its mounts hold; the mount stays
             rm(fs, "/users/u1"; recursive=true)
             @test !isfile(fs, "/users/u1/apps/rma/collections/notes/doc.md")
             @test isdir(fs, "/users/u1/apps/rma/collections")
+            # a removal without force sees a mount point as a directory that is there, also when it is empty
+            rm(fs, "/users/u1/apps/rma/collections"; recursive=true)
             write(fs, "/users/u1/apps/rma/collections/notes/doc.md", "# Back")
         end
         openfs(dir) do fs
             @test mounts(fs) == ["/users/u1/apps/rma/collections", "/vectors"]
-            @test read(fs, "/vectors/a/1") == UInt8[1, 2, 3]
+            @test read(fs, "/vectors/a/1.bin") == UInt8[1, 2, 3]
             @test read(fs, "/users/u1/apps/rma/collections/notes/doc.md", String) == "# Back"
         end
         # read-only, while another handle writes
         fs = openfs(dir)
         ro = openfs(dir; readonly=true)
-        @test read(ro, "/vectors/a/2", String) == "v"
-        @test_throws FSError write(ro, "/x", "y")
-        @test_throws FSError rm(ro, "/vectors/a/2")
+        @test read(ro, "/vectors/a/2.bin", String) == "v"
+        @test_throws FSError write(ro, "/x.txt", "y")
+        @test_throws FSError rm(ro, "/vectors/a/2.bin")
+        @test_throws FSError rm(ro, "/vectors/a/2.bin"; force=true)
+        @test_throws FSError mv(ro, "/vectors/a/2.bin", "/vectors/a/3.bin")
         @test_throws FSError mount!(ro, "/m")
         @test_throws FSError backup(ro, joinpath(mktempdir(), "b"))           # backups come from the writer
         close(ro)
         # a closed handle: an error, not a crash
-        for f in (() -> read(ro, "/vectors/a/1"), () -> get(ro, "/x", nothing), () -> isfile(ro, "/x"), () -> isdir(ro, "/vectors"),
-                  () -> readdir(ro, "/"), () -> scan(ro, "/"), () -> write(ro, "/x", "y"))
+        for f in (() -> read(ro, "/vectors/a/1.bin"), () -> get(ro, "/x.txt", nothing), () -> isfile(ro, "/x.txt"),
+                  () -> isfile(ro, "/vectors"), () -> isdir(ro, "/vectors"), () -> isdir(ro, "/x.txt"), () -> ispath(ro, "/x.txt"),
+                  () -> readdir(ro, "/"), () -> scan(ro, "/"), () -> filepaths(ro, "/"), () -> write(ro, "/x.txt", "y"),
+                  () -> rm(ro, "/x.txt"; force=true), () -> mv(ro, "/x.txt", "/y.txt"), () -> invalidpaths(ro))
             @test_throws FSError f()
         end
         # compaction keeps what is there
         compact!(fs)
-        @test read(fs, "/vectors/a/1") == UInt8[1, 2, 3] && read(fs, "/vectors/a/2", String) == "v"
+        @test read(fs, "/vectors/a/1.bin") == UInt8[1, 2, 3] && read(fs, "/vectors/a/2.bin", String) == "v"
         # backup and restore
         bk = joinpath(mktempdir(), "backups")
         backup(fs, bk)
-        write(fs, "/after", "not in the backup")
+        write(fs, "/after.txt", "not in the backup")
         backup(fs, bk; keep=1)
-        rm(fs, "/after")
+        rm(fs, "/after.txt")
         close(fs)
         back = joinpath(mktempdir(), "restored")
         RocksDB.BackupEngine(bk) do be
@@ -247,8 +309,8 @@ tmp() = joinpath(mktempdir(), "fs")
             RocksDB.restore_latest_backup!(be, back)
         end
         openfs(back; readonly=true) do r
-            @test read(r, "/after", String) == "not in the backup"
-            @test read(r, "/vectors/a/1") == UInt8[1, 2, 3]
+            @test read(r, "/after.txt", String) == "not in the backup"
+            @test read(r, "/vectors/a/1.bin") == UInt8[1, 2, 3]
         end
     end
 
@@ -288,6 +350,8 @@ tmp() = joinpath(mktempdir(), "fs")
             @test glob(fs, "/users/**/steps/*") == ["/users/u1/apps/a/sessions/s1/steps/001.json"]
             @test glob(fs, "/users/[!u]*") == ["/users/x9"] && glob(fs, "/users/u1/account.json") == ["/users/u1/account.json"]
             @test glob(fs, "/users/u3/*") == String[] && glob(fs, "/nope/*") == String[] && glob(fs, "/*") == ["/empty", "/system", "/users", "/vectors"]
+            @test glob(fs, "/users/u1/account.json/*") == String[]         # nothing is under a file
+            @test find(fs, "/users/u1/account.json"; type=:dir) == String[] && find(fs, "/users/u9/account.json") == String[]
             @test_throws FSError glob(fs, "users/*")
             @test_throws FSError glob(fs, "/a b/*")
         end
@@ -297,11 +361,11 @@ tmp() = joinpath(mktempdir(), "fs")
         openfs(tmp()) do fs
             @sync for t in 1:8
                 Threads.@spawn for i in 1:50
-                    write(fs, "/t$t/$i", string(i))
+                    write(fs, "/t$t/$i.txt", string(i))
                 end
             end
             @test length(scan(fs)) == 400
-            @test readdir(fs, "/t3") == sort(string.(1:50))
+            @test readdir(fs, "/t3") == sort(string.(1:50) .* ".txt")
         end
     end
 
@@ -319,19 +383,20 @@ tmp() = joinpath(mktempdir(), "fs")
             end
             write(b, long, "long")
             write(b, "/vec/m1/v.bin", collect(UInt8, 0:255))
-            write(b, "/empty", "")
+            write(b, "/empty.txt", "")
         end
 
         # every file, in path order across the mount, as of one moment
         seen = String[]
         eachfile(fs) do p, v
             push!(seen, p)
-            length(seen) == 1 && write(fs, "/docs/zz-written-meanwhile", "x")   # after the snapshot: not seen
+            length(seen) == 1 && write(fs, "/docs/zz-written-meanwhile.txt", "x")   # after the snapshot: not seen
         end
-        @test seen == filter(!=("/docs/zz-written-meanwhile"), filepaths(fs)) && issorted(seen) && "/vec/m1/v.bin" in seen
-        rm(fs, "/docs/zz-written-meanwhile")
+        @test seen == filter(!=("/docs/zz-written-meanwhile.txt"), filepaths(fs)) && issorted(seen) && "/vec/m1/v.bin" in seen
+        rm(fs, "/docs/zz-written-meanwhile.txt")
         @test (ps = String[]; eachfile((p, _) -> push!(ps, p), fs, doc(3) * "/doc.json"); ps) == [doc(3) * "/doc.json"]
         @test (ps = String[]; eachfile((p, _) -> push!(ps, p), fs, "/nothing"); isempty(ps))
+        @test (ps = String[]; eachfile((p, _) -> push!(ps, p), fs, "/nothing.json"); isempty(ps))
 
         # a dump: parts cut between documents, a manifest, the same bytes twice
         m = RocksFS.dump(fs, at("d1"); part_bytes=200_000, depth=2, info=Dict("what" => "test"))
@@ -363,9 +428,9 @@ tmp() = joinpath(mktempdir(), "fs")
 
         # load: a new base with the same files and mount points
         fs2 = RocksFS.load(at("d1"), at("b"))
-        @test mounts(fs2) == ["/vec"] && scan(fs2) == scan(fs) && read(fs2, long, String) == "long" && read(fs2, "/empty") == UInt8[]
+        @test mounts(fs2) == ["/vec"] && scan(fs2) == scan(fs) && read(fs2, long, String) == "long" && read(fs2, "/empty.txt") == UInt8[]
         @test RocksDB.get(fs2.db, "/m1/v.bin"; cf=fs2.db.column_families["/vec"]) == collect(UInt8, 0:255)   # in its family
-        write(fs2, "/after-load", "writable")
+        write(fs2, "/after-load.txt", "writable")
         @test_throws FSError RocksFS.load(at("d1"), at("b"))                   # not an empty folder
         bad = at("bad"); cp(at("d1"), bad)
         f = joinpath(bad, m["parts"][2]["name"]); x = read(f); x[end÷2] ⊻= 0xff; write(f, x)
@@ -381,26 +446,26 @@ tmp() = joinpath(mktempdir(), "fs")
         RocksFS.dump(fs, at("e"); path="/docs", depth=2)
         @test import!(fs2, at("e")) == length(filepaths(fs, "/docs"))
         @test read(fs2, doc(1) * "/doc.json", String) == "changed" && isfile(fs2, "/docs/new/doc.json") && !isdir(fs2, doc(2))
-        @test isfile(fs2, "/after-load") && isfile(fs2, "/vec/m1/v.bin")      # what is outside the directory stays
-        write(fs, "/docs/only-in-a", "1")
+        @test isfile(fs2, "/after-load.txt") && isfile(fs2, "/vec/m1/v.bin")  # what is outside the directory stays
+        write(fs, "/docs/only-in-a.txt", "1")
         @test import!(fs2, at("a"); path="/docs") == length(filepaths(fs, "/docs"))
-        @test isfile(fs2, "/docs/only-in-a") && filepaths(fs2, "/docs") == filepaths(fs, "/docs")
+        @test isfile(fs2, "/docs/only-in-a.txt") && filepaths(fs2, "/docs") == filepaths(fs, "/docs")
         @test_throws FSError import!(fs2, at("a"); path="/")                  # not the root
         @test_throws FSError import!(fs2, at("a"); path="/nothing-there")     # nothing to import: nothing removed
         @test_throws FSError import!(fs2, at("b"); path="/docs")              # this base
-        write(fs, "/f/x", "1"); write(fs2, "/f", "a file here")
-        @test_throws FSError import!(fs2, at("a"); path="/f")                 # over a file
-        @test read(fs2, "/f", String) == "a file here"
+        @test_throws FSError import!(fs2, at("a"); path=doc(1) * "/doc.json")  # the path of a file
+        @test read(fs2, doc(1) * "/doc.json", String) == "changed"
         @test_throws ArgumentError import!(fs2, at("a"))                      # from a base, the path is needed
 
-        # what an import or a load checks of the paths it brings
+        # what an import or a load checks of the paths it brings: the text of each path, and their order
         g = RocksFS.Ingest(fs2, nothing, :load)
         try
-            RocksFS.add!(g, "/p", UInt8[1])
-            RocksFS.add!(g, "/p-q", UInt8[2])
-            @test_throws FSError RocksFS.add!(g, "/p/r", UInt8[3])            # /p is a file, two paths before
-            @test_throws FSError RocksFS.add!(g, "/o", UInt8[4])              # out of order
-            @test_throws FSError RocksFS.add!(g, "/vec", UInt8[5])            # a mount point
+            RocksFS.add!(g, "/p/r.txt", UInt8[1])
+            RocksFS.add!(g, "/q.txt", UInt8[2])
+            @test_throws FSError RocksFS.add!(g, "/o.txt", UInt8[3])          # out of order
+            @test_throws FSError RocksFS.add!(g, "/r", UInt8[4])              # the path of a directory
+            @test_throws FSError RocksFS.add!(g, "/r.d/x.txt", UInt8[5])      # a file name used as a directory
+            @test_throws FSError RocksFS.add!(g, "/vec", UInt8[6])            # a mount point is a directory
         finally
             RocksFS.cleanup!(g)
         end
@@ -412,6 +477,41 @@ tmp() = joinpath(mktempdir(), "fs")
             @test scan(c) == scan(fs2) && mounts(c) == ["/vec"]
         end
         close(fs); close(fs2)
+
+        # a base written by RocksFS 1.1 can hold paths that are not the path of a file by the rules of names
+        old = openfs(at("old"))
+        mount!(old, "/vec")
+        write(old, "/users/u1/account.json", "{}")
+        put!(old.db, "/users/u1/steps/001", "a file without an extension")
+        put!(old.db, "/v1.0/notes.txt", "under a directory with a dot")
+        put!(old.db, "/m1/v", "in a mount point"; cf=old.db.column_families["/vec"])
+        @test invalidpaths(old) == ["/users/u1/steps/001", "/v1.0/notes.txt", "/vec/m1/v"]
+        @test_throws FSError read(old, "/users/u1/steps/001")                 # not reachable by its path
+        @test "users" in readdir(old)                                         # the walks still list what is there
+        # a dump of it is refused by load and by import!, with the first such path in the message
+        RocksFS.dump(old, at("old-dump"))
+        err = try RocksFS.load(at("old-dump"), at("old-loaded")); nothing catch e; e end
+        @test err isa FSError && err.path == "/users/u1/steps/001" && occursin("RocksFS 1.1", err.msg)
+        fresh = openfs(at("fresh"))
+        @test_throws FSError import!(fresh, at("old"); path="/users")
+        @test filepaths(fresh) == String[]
+        # mv gives each one a valid path, in its own column family
+        mv(old, "/users/u1/steps/001", "/users/u1/steps/001.txt")
+        mv(old, "/v1.0/notes.txt", "/v1/notes.txt")
+        mv(old, "/vec/m1/v", "/vec/m1/v.bin")
+        @test invalidpaths(old) == String[]
+        @test read(old, "/users/u1/steps/001.txt", String) == "a file without an extension"
+        @test RocksDB.get(old.db, "/m1/v.bin"; cf=old.db.column_families["/vec"]) == Vector{UInt8}("in a mount point")
+        RocksFS.dump(old, at("old-dump2"))
+        loaded = RocksFS.load(at("old-dump2"), at("old-loaded2"))
+        @test scan(loaded) == scan(old)
+        @test import!(fresh, at("old"); path="/users") == 2
+        close(old); close(loaded); close(fresh)
+        # a column family that is not the path of a directory is not a mount point
+        RocksDB.opendb(at("cf"); column_families=["default", "/a.b"], create_if_missing=true,
+                       create_missing_column_families=true) do db
+        end
+        @test_throws FSError openfs(at("cf"))
         @test isempty(filter(startswith(".rocksfs-ingest-"), readdir(root)))   # no SST files left behind
     end
 end

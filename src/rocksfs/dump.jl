@@ -25,21 +25,22 @@ const SST_ROLL = 256 * 2^20          # bytes of contents per SST file when loadi
 """
     eachfile(f, fs, path="/")
 
-Calls `f(path, contents)` for every file under directory `path` (or for `path` itself, if it is a file), in path order
-across mount points, as the base was at one moment (a snapshot): what is written meanwhile is not seen. Nothing if the
-path is not there.
+Calls `f(path, contents)` for every file under directory `path` (or for `path` itself, if it is the path of a file), in
+path order across mount points, as the base was at one moment (a snapshot): what is written meanwhile is not seen.
+Nothing if the path is not there.
 """
 function eachfile(f, fs::FS, path::AbstractString="/")
-    p = checkpath(path, :eachfile)
+    p, isfile_ = pathkind(path, :eachfile)
     checkopen(fs, :eachfile)
     snap = RocksDB.Snapshot(fs.db)
     ro = RocksDB.ReadOptions(; snapshot=snap)
     its = RocksDB.DBIterator[]
     try
         cf, k = locate(fs, p)
-        if !(p == "/" || ismount(fs, p))
+        if isfile_
             v = get(fs.db, k; cf, options=ro)
-            v === nothing || (f(p, Vector{UInt8}(v)); return nothing)
+            v === nothing || f(p, Vector{UInt8}(v))
+            return nothing
         end
         # one stream per column family that holds something under p: (mount point, iterator, key prefix)
         streams = Tuple{String,RocksDB.DBIterator,String}[]
@@ -267,7 +268,7 @@ end
 """
     dump(fs, dir; path="/", part_bytes=32 MiB, depth=nothing, level=3, info=nothing) -> manifest (a Dict)
 
-Writes the files under `path` (the whole tree by default) into folder `dir` (new, or empty) as tar.zst parts of about
+Writes the files under directory `path` (the whole tree by default) into folder `dir` (new, or empty) as tar.zst parts of about
 `part_bytes` bytes of contents and a `manifest.toml`, as the base was at one moment. A part ends between units: `depth`
 makes the first `depth` components of a path one unit (`4` keeps each `/collections/<c>/docs/<doc>` whole in one
 part), each file is one by default. `level` is zstd's. `info`, if given (a `Dict` that TOML can hold), goes into the
@@ -275,7 +276,7 @@ manifest as it is. The same files give the same bytes.
 """
 function dump(fs::FS, dir::AbstractString; path::AbstractString="/", part_bytes::Integer=32 * 2^20,
               depth::Union{Nothing,Integer}=nothing, level::Integer=3, info=nothing)
-    p = checkpath(path, :dump)
+    p = checkdir(path, :dump)
     checkopen(fs, :dump)
     part_bytes >= 4 || throw(ArgumentError("part_bytes must be at least 4"))
     depth === nothing || depth >= 1 || throw(ArgumentError("depth must be at least 1"))
@@ -364,9 +365,9 @@ end
 # --- writing SST files and ingesting them -------------------------------------------------------------------------
 
 """
-Files in path order turned into SST files, one run per column family, to be ingested. It checks what a batch would:
-valid paths, in strictly increasing order, none both a file and a directory (`stack`: the files that are a textual
-prefix of the last path), none a mount point or above one, all under `under` when given.
+Files in path order turned into SST files, one run per column family, to be ingested. It checks each path by its
+text: the path of a file ([`isfilename`](@ref), [`isdirname`](@ref)), in strictly increasing order, under `under` when
+given. With those names a path is never both a file and a directory, a mount point, or above one.
 """
 mutable struct Ingest
     fs::FS
@@ -375,7 +376,6 @@ mutable struct Ingest
     writers::Dict{String,RocksDB.SstFileWriter}
     files::Dict{String,Vector{String}}
     last::String
-    stack::Vector{String}
     n::Int
     seq::Int
     op::Symbol
@@ -383,21 +383,20 @@ end
 
 Ingest(fs::FS, under, op::Symbol) =
     Ingest(fs, mktempdir(dirname(abspath(fs.dir)); prefix=".rocksfs-ingest-"), under, Dict{String,RocksDB.SstFileWriter}(),
-           Dict{String,Vector{String}}(), "", String[], 0, 0, op)
+           Dict{String,Vector{String}}(), "", 0, 0, op)
 
 function add!(g::Ingest, path::AbstractString, data::AbstractVector{UInt8})
     fs = g.fs
-    p = checkpath(path, g.op)
-    (p == "/" || ismount(fs, p) || hasmountbelow(fs, p)) && throw(FSError(g.op, p, "is a directory (a mount point, or above one)"))
+    p = try
+        checkfile(path, g.op)
+    catch e
+        e isa FSError || rethrow()
+        throw(FSError(g.op, e.path, e.msg * ". What is brought holds a path that is not the path of a file by the " *
+                                    "rules of names of RocksFS 1.2; a dump or a base written by RocksFS 1.1 can hold " *
+                                    "such names: rename them in the base (`invalidpaths`, `mv`) and bring it again"))
+    end
     g.under === nothing || startswith(p, dirprefix(g.under)) || throw(FSError(g.op, p, "is not under $(g.under)"))
     p > g.last || throw(FSError(g.op, p, "the paths are not in increasing order (after $(repr(g.last)))"))
-    while !isempty(g.stack) && !startswith(p, last(g.stack))
-        pop!(g.stack)
-    end
-    for f in g.stack
-        startswith(p, f * "/") && throw(FSError(g.op, p, "$f is a file"))
-    end
-    push!(g.stack, p)
     g.last = p
     m = owner(fs, p)
     _, k = locate(fs, p)
@@ -477,8 +476,8 @@ Replaces directory `path` of `fs` with what `src` holds there, and returns how m
 (a folder with `manifest.toml`; `path` is the dumped path by default) or another RocksFS base (`path` required), read
 as it was at one moment. The files are written as SST files and ingested, without going through batches; whatever
 `path` held before is removed. Not atomic: between the removal and the ingest a reader sees the directory empty, so
-import into a directory nobody reads yet (a project beside the one in use) and switch to it after. `path` cannot be
-the root (use `load` for a whole base), a file, or under a file.
+import into a directory nobody reads yet (a project beside the one in use) and switch to it after. `path` is the path
+of a directory, and not the root (use `load` for a whole base).
 """
 function import!(fs::FS, src::AbstractString; path::Union{Nothing,AbstractString}=nothing, verify::Bool=true)
     checkopen(fs, :import!)
@@ -486,7 +485,7 @@ function import!(fs::FS, src::AbstractString; path::Union{Nothing,AbstractString
     isdump = Base.isfile(joinpath(src, MANIFEST))
     m = isdump ? read_manifest(src) : nothing
     path === nothing && !isdump && throw(ArgumentError("import! from a base needs `path`"))
-    p = checkpath(path === nothing ? m["path"] : path, :import!)
+    p = checkdir(path === nothing ? m["path"] : path, :import!)
     p == "/" && throw(FSError(:import!, p, "the root cannot be imported over: load a dump into a new base instead"))
     abspath(src) == abspath(fs.dir) && throw(FSError(:import!, String(src), "is this base"))
     g = Ingest(fs, p, :import!)
@@ -502,10 +501,6 @@ function import!(fs::FS, src::AbstractString; path::Union{Nothing,AbstractString
         finish_ssts!(g)
         g.n == 0 && throw(FSError(:import!, p, "nothing to import there: the directory is left as it is"))
         lock(fs.lock) do
-            for a in ancestors(p)
-                isfile(fs, a) && throw(FSError(:import!, p, "$a is a file"))
-            end
-            isfile(fs, p) && throw(FSError(:import!, p, "is a file"))
             wb = RocksDB.WriteBatch()
             cf, k = locate(fs, p)
             kp = dirprefix(k)

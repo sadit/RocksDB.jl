@@ -26,8 +26,9 @@ The package exposes RocksDB at three levels:
    constructor, atomic batch writes, column families as dict-like
    sub-namespaces, and read-only point-in-time snapshot views; and
    **`RocksDB.RocksFS`**, a file system of paths over one database (implicit
-   directories, atomic batches, column families as mounted directories,
-   reproducible dumps).
+   directories, names that say whether they are a file or a directory,
+   atomic batches, column families as mounted directories, reproducible
+   dumps).
 
 ## Installation
 
@@ -126,9 +127,11 @@ indexing and iteration are.
 
 ### Tier 3: `RocksDB.RocksFS`, a file system of paths
 
-Keys are paths, values are the files' contents; directories are implicit, a path is a file or a
-directory (never both), and several writes and removals go together in one atomic batch.
-Column families become directories mounted on the root.
+Keys are paths, values are the files' contents; directories are implicit, and several writes and
+removals go together in one atomic batch. A file name ends with a dot and an extension
+(`account.json`), and a directory name has no dot (`users`), so a path is the path of a file or of
+a directory by its text, never both, and a write reads nothing from the base. Column families
+become directories mounted on the root.
 
 ```julia
 using RocksDB, RocksDB.RocksFS
@@ -155,15 +158,18 @@ close(fs)
 application then invents its own key encoding, prefixes and indexes, and gets the same things
 wrong (a prefix scan for `doc:1` that also matches `doc:10`). RocksFS fixes one layout: paths in a
 small alphabet with `/` as the separator, so a directory is an unambiguous key range; directories
-are implicit and a path is a file or a directory, never both, checked in every batch; `readdir`
-jumps between children instead of scanning; a recursive removal is one range deletion; a directory
+are implicit, and a name says whether it is a file or a directory, so a path is never both;
+`readdir` jumps between children instead of scanning; a recursive removal is one range deletion; a directory
 can live in its own column family with its own options (`mount!`); and a tree can be listed
 (`find`, `glob`) and dumped as plain tar files. Measured on two indexes stored both ways, with
 binary keys in column families and as paths (a full-text index of about 340,000 documents, and the
 records of a vector index of about 80,000): reads cost about the same (0.1 % more on a full-text
 query that reads its posting lists from the base; 0.71 against 0.58 ms for 100 records by id), and
-so does disk (2 % more). Writing costs more, because of the checks: about 2.3 times raw RocksDB
-writes for new small files in a batch, and about the same for rewriting existing ones.
+so does disk (2 % more). Those two indexes were measured on 2026-12-09, with version 1.1. A write
+reads nothing since 1.2, so a batch costs what the same keys cost in a RocksDB batch: measured on
+2026-12-10, 1,000 new records with a lookup entry each (2,000 new files) took 4.9 ms in a RocksFS
+batch and 5.6 ms as a raw `WriteBatch` of the same keys (median of 20 batches, on a base of 80,000
+such records; the difference is within the noise of the run).
 
 **Over a directory tree.** Hundreds of thousands of small files are what file systems do worst. On
 a corpus of 346,712 JSON files (607 MB of contents), the tree took 1.8 GB on XFS and a RocksFS base
@@ -174,13 +180,39 @@ RocksFS has atomic batches, snapshot reads and dumps, and no limit. A base is on
 checkpoint copies it in milliseconds, backups are incremental, and a dump is reproducible.
 
 **When not to use it.** One process writes (others open the base read-only, and see it as it was
-when they opened it); a write replaces a whole file (no append, no seek, no rename, no metadata);
-names are ASCII letters, digits, `.`, `_` and `-`; it is not a mounted file system, so `ls` and
-editors need a dump; large blobs (hundreds of MB) are better as plain files beside it; empty
+when they opened it); a write replaces a whole file (no append, no seek, no metadata); names are
+ASCII letters, digits, `.`, `_` and `-`, a file name has an extension and a directory name has no
+dot; it is not a mounted file system, so `ls` and editors need a dump; large blobs (hundreds of
+MB) are better as plain files beside it, and values of megabytes in a directory mounted on its own
+column family (`mount!`), because a walk of a directory reads the blocks next to it; empty
 directories do not exist.
 
 The measurements were made on a two-socket Xeon server with an XFS disk, one thread, page cache
 warm. The manual has a tutorial, the reference and the design of RocksFS.
+
+#### Incompatible changes in 1.2.0
+
+Version 1.2.0 (2026-12-10) changes what a name can be in RocksFS. In 1.1 any name could be a file
+or a directory, and every write read the base to check that a path was not both. Measured on
+2026-12-10 on an index built in blocks that write 20,000 new small files each: with values of
+megabytes in the same column family, a block took 36 to 140 s instead of 3 s, because the check of
+a new file is a seek, and a seek reads the block of the next key in each file. In 1.2 the name
+says its kind, and no write reads the base. A program written for 1.1 changes this:
+
+- Every file has an extension of 1 to 16 letters or digits: `/users/ana/visits.txt`, not
+  `/users/ana/visits`.
+- No directory, and no mount point, has a dot in its name: `/v1_2/notes.md`, not `/v1.2/notes.md`.
+- `read`, `get` and `write` take the path of a file. `readdir`, `scan`, `mount!`, and the `path`
+  of `RocksFS.dump` and `import!` take the path of a directory. `rm` of the path of a directory
+  needs `recursive=true`.
+- `isfilename` and `isdirname` check one kind of name each. `isvalidname` is `false` for a name
+  with a dot that is not a file name.
+- `mv(fs, src, dst)` moves a file in one atomic write.
+- A base written by 1.1 opens, and `invalidpaths(fs)` lists its paths that break the rules. `mv`
+  takes its source as it is stored, so it gives each one a valid path. `RocksFS.load` and
+  `import!` refuse a dump or a base that holds such a path.
+
+The manual has the whole list in the first page of RocksFS, and the reason in its design page.
 
 ### Tier 1: escape hatch
 
