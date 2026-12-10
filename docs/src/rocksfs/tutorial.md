@@ -40,7 +40,7 @@ writing (section 11).
 string or a byte vector. The directories on the way (`/users`, `/users/ana`, ...) are not
 created; they exist because the file is under them. The name of a file ends with a dot and an
 extension (`profile.json`, `2026-12-01.md`, `avatar.bin`), and the name of a directory has no dot
-(`users`, `ana`, `notes`): section 3 has the rule.
+(`users`, `ana`, `notes`), or it ends in `.dir`: section 3 has the rule.
 
 ```julia
 write(fs, "/users/ana/profile.json", """{"name": "Ana", "lang": "es"}""")    # 29
@@ -95,24 +95,52 @@ What cannot be done throws an `FSError`, which names the operation, the path and
 read(fs, "/users/carla/profile.json")
 # ERROR: RocksFS.read("/users/carla/profile.json"): no such file
 read(fs, "/users/ana/notes")
-# ERROR: RocksFS.read("/users/ana/notes"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.read("/users/ana/notes"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
 readdir(fs, "/users/ana/profile.json")
 # ERROR: RocksFS.readdir("/users/ana/profile.json"): is the path of a file (its name has an extension), not of a directory
 ```
 
 **A name says what it is.** The name of a file is a stem, a dot and an extension of 1 to 16
-letters or digits. The name of a directory has no dot. So a path is the path of a file or of a
-directory by its text, never both, and RocksFS reads nothing to know which: `/users/ana/notes`
-can only be a directory, and nothing can be under `/users/ana/profile.json`. A file needs an
-extension, also a `README`:
+letters or digits. The name of a directory has no dot, or it ends in `.dir` (below). So a path is
+the path of a file or of a directory by its text, never both, and RocksFS reads nothing to know
+which: `/users/ana/notes` can only be a directory, and nothing can be under
+`/users/ana/profile.json`. A file needs an extension, also a `README`:
 
 ```julia
 write(fs, "/users/ana/notes", "a file where a directory is")
-# ERROR: RocksFS.write("/users/ana/notes"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.write("/users/ana/notes"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
 write(fs, "/users/ana/profile.json/extra.txt", "a file under a file")
-# ERROR: RocksFS.write("/users/ana/profile.json/extra.txt"): "profile.json" is the name of a file (it has an extension), and it is used as a directory
+# ERROR: RocksFS.write("/users/ana/profile.json/extra.txt"): "profile.json" is the name of a file (it has an extension), and it is used as a directory: a directory name has no dot, or it ends in '.dir'
 write(fs, "/users/ana/README", "a file without an extension")
-# ERROR: RocksFS.write("/users/ana/README"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.write("/users/ana/README"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
+```
+
+**A directory whose name has dots ends in `.dir`.** A name that comes from data often has dots:
+a version, the name of a model. Such a name is the name of a directory with `.dir` after it, and
+the stem keeps its dots. Without the suffix, `small-0.6b` reads as a file name, with the
+extension `6b`:
+
+```julia
+write(fs, "/users/ana/models/small-0.6b.dir/config.json", """{"dim": 1024}""")   # 13
+write(fs, "/users/ana/models/small-0.6b.dir/notes.md", "# Small")                 # 7
+readdir(fs, "/users/ana/models")                       # ["small-0.6b.dir"]
+readdir(fs, "/users/ana/models/small-0.6b.dir")        # ["config.json", "notes.md"]
+isdir(fs, "/users/ana/models/small-0.6b.dir"), isfile(fs, "/users/ana/models/small-0.6b.dir")   # (true, false)
+
+write(fs, "/users/ana/models/small-0.6b/config.json", "{}")
+# ERROR: RocksFS.write("/users/ana/models/small-0.6b/config.json"): "small-0.6b" is the name of a file (it has an extension), and it is used as a directory: a directory name has no dot, or it ends in '.dir'
+write(fs, "/users/ana/models/small-0.6b.dir", "a file")
+# ERROR: RocksFS.write("/users/ana/models/small-0.6b.dir"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
+```
+
+Names are case sensitive, because the keys of the base are. Only `.dir` in lower case marks a
+directory, so `small-0.6b.DIR` is the name of a file, and it can be beside the directory:
+
+```julia
+write(fs, "/users/ana/models/small-0.6b.DIR", "a file: names are case sensitive")   # 32
+readdir(fs, "/users/ana/models")                       # ["small-0.6b.DIR", "small-0.6b.dir"]
+isfilename("small-0.6b.DIR"), isdirname("small-0.6b.DIR"), isdirname("small-0.6b.dir")   # (true, false, true)
+rm(fs, "/users/ana/models"; recursive=true)
 ```
 
 Paths start with `/`, and each name uses only letters, digits, `.`, `_` and `-`:
@@ -121,9 +149,9 @@ Paths start with `/`, and each name uses only letters, digits, `.`, `_` and `-`:
 write(fs, "users/ana/x.md", "no leading slash")
 # ERROR: RocksFS.write("users/ana/x.md"): a path starts with '/' and does not end with one
 write(fs, "/users/ana/my notes.md", "a space")
-# ERROR: RocksFS.write("/users/ana/my notes.md"): invalid name "my notes.md": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits
+# ERROR: RocksFS.write("/users/ana/my notes.md"): invalid name "my notes.md": a directory name has letters, digits, '_' and '-', or a stem that can also have dots and then '.dir'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits other than 'dir'
 write(fs, "/users/ana/../luis/profile.json", "dot-dot")
-# ERROR: RocksFS.write("/users/ana/../luis/profile.json"): invalid name "..": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits
+# ERROR: RocksFS.write("/users/ana/../luis/profile.json"): invalid name "..": a directory name has letters, digits, '_' and '-', or a stem that can also have dots and then '.dir'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits other than 'dir'
 ```
 
 When a name comes from outside (a user name, a token in a URL), check it with `isdirname` or
@@ -265,7 +293,7 @@ batch(fs) do b
     write(b, "/users/carla/profile.json", """{"name": "Carla"}""")
     write(b, "/users/carla/notes", "the path of a directory")
 end
-# ERROR: RocksFS.write("/users/carla/notes"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.write("/users/carla/notes"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
 ispath(fs, "/users/carla")               # false
 ```
 
@@ -424,7 +452,7 @@ what is inside a mount leaves the mount point in place:
 mount!(fs, "/users")
 # ERROR: RocksFS.mount!("/users"): is a directory that already exists
 write(fs, "/blobs", "a mount point is a directory")
-# ERROR: RocksFS.write("/blobs"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.write("/blobs"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
 
 rm(fs, "/blobs/ana"; recursive=true)
 (isdir(fs, "/blobs"), readdir(fs, "/blobs"))     # (true, String[])
@@ -622,12 +650,13 @@ the parts near what changed differ: compare the manifests to know which parts to
 
 ---
 
-## 15. A base written by RocksFS 1.1
+## 15. A base written by RocksFS 1.1 or 1.2.0
 
 Until version 1.1 a name could be a file or a directory whatever its form, so a base written by
-1.1 can hold files without an extension, or under a directory whose name has a dot. Version 1.2
-opens such a base, and its walks (`readdir`, `filepaths`, `scan`) still list those files, but a
-file with such a path cannot be read or written by it. `invalidpaths` lists them, and `mv` takes
+1.1 can hold files without an extension, or under a directory whose name has a dot. A base
+written by 1.2.0 can hold a file with the extension `dir`, which since 1.2.1 is the name of a
+directory. Version 1.2.1 opens such a base, and its walks (`readdir`, `filepaths`, `scan`) still
+list those files, but a file with such a path cannot be read or written by it. `invalidpaths` lists them, and `mv` takes
 its source as it is stored, so it gives each one a valid path. Here two files are written with
 RocksDB directly, as 1.1 would have stored them:
 
@@ -639,7 +668,7 @@ write(old, "/users/ana/profile.json", "{}")
 
 invalidpaths(old)             # ["/users/ana/notes.d/2026-12-01.md", "/users/ana/visits"]
 read(old, "/users/ana/visits", String)
-# ERROR: RocksFS.read("/users/ana/visits"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.read("/users/ana/visits"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
 
 mv(old, "/users/ana/visits", "/users/ana/visits.txt")
 mv(old, "/users/ana/notes.d/2026-12-01.md", "/users/ana/notes/2026-12-01.md")
@@ -651,3 +680,17 @@ close(old)
 
 `RocksFS.load` and `import!` refuse a dump or a base that holds such a path, and the error names
 the first one: rename in the base first, then dump it again.
+
+A file that 1.2.0 wrote with the extension `dir` is found and renamed the same way:
+
+```julia
+old = openfs(joinpath(dir, "old"))
+put!(old.db, "/users/ana/old/thing.dir", "written by 1.2.0")         # a file name in 1.2.0
+invalidpaths(old)             # ["/users/ana/old/thing.dir"]
+read(old, "/users/ana/old/thing.dir", String)
+# ERROR: RocksFS.read("/users/ana/old/thing.dir"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
+mv(old, "/users/ana/old/thing.dir", "/users/ana/old/thing.bin")
+invalidpaths(old)             # String[]
+read(old, "/users/ana/old/thing.bin", String)                      # "written by 1.2.0"
+close(old)
+```

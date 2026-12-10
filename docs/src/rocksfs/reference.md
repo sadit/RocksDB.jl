@@ -33,12 +33,19 @@ A path is a `String` (any `AbstractString` is accepted and converted) with this 
 - **A file name** is a stem, a dot and an extension. The stem has one or more characters of the
   alphabet, dots included. The extension has 1 to 16 letters or digits. `profile.json`,
   `001.json`, `a.b.txt`, `u_01-JE.x` and `v.f32` are file names.
-- **A directory name** has no dot. `users`, `u_01-JE` and `001` are directory names.
-- A name with a dot that is not a file name is not a name: `v1.` (no extension), `.keep` (no
+  The extension is not `dir`: `a.dir.json` is a file name, and `a.dir` is not.
+- **A directory name** has one of two forms. It has no dot: `users`, `u_01-JE` and `001` are
+  directory names. Or it is a stem and `.dir` (since 1.2.1): the stem has one or more characters
+  of the alphabet, dots included, so `v1.2.dir`, `model-0.6b.dir` and `a.dir` are directory
+  names.
+- **Names are case sensitive**, as the keys of the base are. Only `.dir` in lower case marks a
+  directory: `x.DIR` and `x.Dir` are file names, with the extensions `DIR` and `Dir`.
+- A name with a dot that is neither is not a name: `v1.` (no extension), `.keep` and `.dir` (no
   stem), `a.b_c` (the extension has a `_`), an extension of 17 characters, `.` and `..`.
-- **The path of a file** has directory names and, last, a file name: `/users/ana/profile.json`.
-  **The path of a directory** has directory names only: `/users/ana`. A file name before the last
-  place (`/a.json/b.txt`) makes the path invalid.
+- **The path of a file** has directory names and, last, a file name: `/users/ana/profile.json`,
+  `/models/v1.2.dir/config.json`. **The path of a directory** has directory names only:
+  `/users/ana`, `/models/v1.2.dir`. A file name before the last place (`/a.json/b.txt`) makes the
+  path invalid.
 - So there are no empty names (`//`), no spaces, no other punctuation, and no non-ASCII letters
   (`año` is invalid).
 
@@ -51,30 +58,32 @@ Malformed paths, and paths of the wrong kind, throw `FSError` with one of these 
 write(fs, "users/x.txt", "")
 # ERROR: RocksFS.write("users/x.txt"): a path starts with '/' and does not end with one
 write(fs, "/a b.txt", "")
-# ERROR: RocksFS.write("/a b.txt"): invalid name "a b.txt": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits
+# ERROR: RocksFS.write("/a b.txt"): invalid name "a b.txt": a directory name has letters, digits, '_' and '-', or a stem that can also have dots and then '.dir'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits other than 'dir'
 write(fs, "/a.json/b.txt", "")
-# ERROR: RocksFS.write("/a.json/b.txt"): "a.json" is the name of a file (it has an extension), and it is used as a directory
+# ERROR: RocksFS.write("/a.json/b.txt"): "a.json" is the name of a file (it has an extension), and it is used as a directory: a directory name has no dot, or it ends in '.dir'
 write(fs, "/users/ana", "")
-# ERROR: RocksFS.write("/users/ana"): is the path of a directory: the name of a file ends with a dot and an extension
+# ERROR: RocksFS.write("/users/ana"): is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'
 readdir(fs, "/users/ana/profile.json")
 # ERROR: RocksFS.readdir("/users/ana/profile.json"): is the path of a file (its name has an extension), not of a directory
 ```
 
 There is no normalization and no escaping: `/a/./b.txt` is rejected, not simplified, and a name
 outside the alphabet must be mapped to one inside it by the program (a numeric id, a hash, a
-slug). An identifier with dots that names a directory needs the same: `v1.2` as `v1_2`.
+slug). An identifier with dots names a directory with `.dir` after it: `v1.2` as `v1.2.dir`.
 
 !!! note "A final newline is not a name"
 
-    The checks are the regular expressions `^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,16}\z` and
-    `^[A-Za-z0-9_-]+\z`: `\z` and not `$`, because in Julia's (PCRE) regular expressions `$` also
+    The checks are the regular expressions `^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,16}\z` for a file
+    name, which also must not end in `.dir`, and `^(?:[A-Za-z0-9_-]+|[A-Za-z0-9._-]+\.dir)\z` for
+    a directory name: `\z` and not `$`, because in Julia's (PCRE) regular expressions `$` also
     matches before a final `"\n"`. So `isfilename("abc.txt\n")` is `false`, and `"/abc.txt\n"` or
     `"/a\n/b.txt"` throw `FSError`.
 
-!!! note "A base written by RocksFS 1.1"
+!!! note "A base written by RocksFS 1.1 or 1.2.0"
 
-    Until 1.1 any name could be a file or a directory. A base written by 1.1 can hold paths that
-    are not the path of a file by these rules; see [`invalidpaths`](@ref rocksfs-invalidpaths).
+    Until 1.1 any name could be a file or a directory, and in 1.2.0 `dir` was an extension of a
+    file. A base written by 1.1 or 1.2.0 can hold paths that are not the path of a file by these
+    rules; see [`invalidpaths`](@ref rocksfs-invalidpaths).
 
 ### [Byte order](@id rocksfs-byte-order)
 
@@ -105,11 +114,18 @@ isvalidname(name::AbstractString) -> Bool
 ```
 
 - `isfilename`: whether `name` can be the name of a file: a stem, a dot and an extension of 1 to
-  16 letters or digits.
+  16 letters or digits other than `dir`.
 - `isdirname`: whether `name` can be the name of a directory: letters, digits, `_` and `-`,
-  without a dot.
+  without a dot, or a stem that can also have dots and then `.dir` (since 1.2.1).
 - `isvalidname`: one or the other. Until 1.1 it accepted every name of the alphabet except `.`
   and `..`.
+
+```julia
+isdirname("users"), isdirname("v1.2.dir"), isdirname("v1.2")          # (true, true, false)
+isfilename("v1.2"), isfilename("a.dir.json"), isfilename("a.dir")     # (true, true, false)
+isfilename("x.DIR"), isdirname("x.DIR")                               # (true, false): names are case sensitive
+isvalidname(".dir"), isvalidname("v1.")                               # (false, false)
+```
 
 They never throw. Use them on anything that comes from outside before interpolating it into a
 path: `isdirname` for a user name that becomes a directory, `isfilename` for a file name.
@@ -121,6 +137,7 @@ isfilename("account")             # false
 isfilename(".keep")               # false
 isdirname("u_01-JE")              # true
 isdirname("v1.2")                 # false
+isdirname("v1.2.dir")             # true
 isdirname("a/b")                  # false
 isdirname(repeat("a", 300))       # true
 isvalidname("v1.")                # false
@@ -153,7 +170,8 @@ Errors:
 
 - `FSError(:openfs, dir, "column family … is not a RocksFS mount point: …")` if the database has
   a column family whose name is not `default` and is not the path of a directory: it is not a
-  RocksFS base, or it is a base written by 1.1 with a mount point whose name has a dot.
+  RocksFS base, or it is a base written by 1.1 with a mount point whose name has a dot and does
+  not end in `.dir`.
 
 `openfs` does not look at the paths of the files. A base written by 1.1 opens also when some of
 its paths break the rules of names (see [`invalidpaths`](@ref rocksfs-invalidpaths)).
@@ -513,8 +531,10 @@ invalidpaths(fs::FS) -> Vector{String}
 ```
 
 The paths stored in the base that are not the path of a file by the rules of names, sorted. A
-base written by 1.2 or later has none. A base written by 1.1 can have some: a file without an
-extension, a file under a directory whose name has a dot. It walks every key of the base, in
+base written by 1.2.1 or later has none. A base written by 1.1 can have some: a file without an
+extension, a file under a directory whose name has a dot and does not end in `.dir`. A base
+written by 1.2.0 can have one kind: a file with the extension `dir`, which since 1.2.1 is the name of
+a directory. It walks every key of the base, in
 every column family, without reading the contents; it works on a read-only handle.
 
 Such a file is listed by `readdir`, `filepaths`, `scan` and `eachfile`, which read keys as they
@@ -687,9 +707,9 @@ itself (a locked base, a missing folder, a full disk) are `RocksDB.RocksDBExcept
 | `op` | `msg` |
 |:--|:--|
 | any | `a path starts with '/' and does not end with one` |
-| any | `invalid name "…": a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits` |
-| any | `"…" is the name of a file (it has an extension), and it is used as a directory` |
-| one that takes a file | `is the path of a directory: the name of a file ends with a dot and an extension` |
+| any | `invalid name "…": a directory name has letters, digits, '_' and '-', or a stem that can also have dots and then '.dir'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits other than 'dir'` |
+| any | `"…" is the name of a file (it has an extension), and it is used as a directory: a directory name has no dot, or it ends in '.dir'` |
+| one that takes a file | `is the path of a directory: the name of a file ends with a dot and an extension other than 'dir'` |
 | one that takes a directory | `is the path of a file (its name has an extension), not of a directory` |
 | `:read` | `no such file` |
 | `:readdir` | `no such directory` |

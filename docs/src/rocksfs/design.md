@@ -27,7 +27,7 @@ binary keys in column families and as paths (a full-text index of about 340,000 
 records of a vector index of about 80,000): reads cost about the same (0.1 % more on a full-text
 query that reads its posting lists from the base; 0.71 against 0.58 ms for 100 records by id), and
 so does disk (2 % more). Those two indexes were measured on 2026-12-09, with version 1.1. A write
-reads nothing since 1.2, so a batch costs what the same keys cost in a RocksDB batch: measured on
+reads nothing since 1.2.0, so a batch costs what the same keys cost in a RocksDB batch: measured on
 2026-12-10, 1,000 new records with a lookup entry each (2,000 new files) took 4.9 ms in a RocksFS
 batch and 5.6 ms as a raw `WriteBatch` of the same keys (median of 20 batches, on a base of 80,000
 such records; the difference is within the noise of the run).
@@ -42,8 +42,8 @@ checkpoint copies it in milliseconds, backups are incremental, and a dump is rep
 
 **When not to use it.** One process writes (others open the base read-only, and see it as it was
 when they opened it); a write replaces a whole file (no append, no seek, no metadata); names are
-ASCII letters, digits, `.`, `_` and `-`, a file name has an extension and a directory name has no
-dot; it is not a mounted file system, so `ls` and
+ASCII letters, digits, `.`, `_` and `-`, a file name has an extension, and a directory name has no
+dot or ends in `.dir`; it is not a mounted file system, so `ls` and
 editors need a dump; large blobs (hundreds of MB) are better as plain files beside it; empty
 directories do not exist.
 
@@ -181,20 +181,48 @@ its samples in the seek of the check: the check of a new file seeks to its path,
 reads the block of the next key in each file of the column family (see "Reading" above). With the
 large values elsewhere the seek reads small blocks.
 
-**Since version 1.2 a name says its kind.** A file name ends with a dot and an extension; a
-directory name has no dot. The path of a file has directory names and, last, a file name. Then
+**Since version 1.2.0 a name says its kind.** A file name ends with a dot and an extension; a
+directory name has no dot (1.2.1 adds a second form, below). The path of a file has directory names
+and, last, a file name. Then
 `/a` and `/a/b` cannot both be files: `/a` is not the path of a file, and in `/a.txt/b.txt` a
 file name is used as a directory, which is not a path at all. The rule holds by the text of the
-paths, for every base that only RocksFS 1.2 wrote, and a write reads nothing. Files such as
+paths, for every base that only RocksFS 1.2.0 or later wrote, and a write reads nothing. Files such as
 `profile.json` and `001.json` under directories such as `users` and `ana` already follow it.
 
 The extension has at most 16 characters so that a dot inside an identifier is less often taken
 for one, and the limit is not needed for the rule itself. The cost of the rule is in the names: a
-file needs an extension (`README.md`, an empty marker `0001.id`), and an identifier with dots
-cannot name a directory until its dots are mapped to another character.
+file needs an extension (`README.md`, an empty marker `0001.id`), and in 1.2.0 an identifier with
+dots could not name a directory until its dots were mapped to another character.
 
-A base written by 1.1 can break the rule. `openfs` does not walk the base to find out;
-`invalidpaths` does, and `mv` renames (see the [reference](@ref rocksfs-invalidpaths)).
+**Since version 1.2.1 a directory name can end in `.dir`.** A name that comes from data often has
+dots: a version (`v1.2`), the name of a model (`small-0.6b`), an identifier made of parts. In 1.2.0
+such a name could not be a directory. A program had to escape its dots, and then the name in the
+tree was not the name in the data. In 1.2.1 a name that ends in `.dir` is the name of a directory,
+and its stem can have dots: `v1.2.dir`, `small-0.6b.dir`. A name without `.dir` still cannot have
+a dot and be a directory.
+
+The exception breaks nothing, because the kind is still read from the text of one name, with no
+read of the base:
+
+- A name that ends in `.dir` is a directory name.
+- Any other name with a dot is a file name, when what follows its last dot is an extension, or it
+  is not a name.
+- A name without a dot is a directory name.
+
+No name is in two of these cases, so a path is still the path of a file or of a directory and
+never both. The one thing that a file loses is the extension `dir`. Names are case sensitive,
+because the keys of the base are compared byte by byte: `x.DIR` does not end in `.dir`, so it is
+the name of a file, with the extension `DIR`, and it can be beside a directory `x.dir`. The
+suffix is part of the name: the directory `v1.2.dir` and the directory `v1` are two directories,
+and a dump extracted to a file system has a folder named `v1.2.dir`.
+
+A directory is still a prefix of keys. The files of `/a.dir` are the keys that start with
+`/a.dir/`, and the bounds of a range deletion are computed from that prefix as for any directory
+(see "Why `0` ends a prefix" above).
+
+A base written by 1.1 can break the rule, and a base written by 1.2.0 can hold a file with the
+extension `dir`. `openfs` does not walk the base to find out; `invalidpaths` does, and `mv`
+renames (see the [reference](@ref rocksfs-invalidpaths)).
 
 ### Batches
 
@@ -263,7 +291,7 @@ from small JSON records. Compaction of the records then does not rewrite the blo
 compression that suits it, and a walk of a directory of small files does not read the blocks of
 the large values (see "Reading" above, and the measurement in
 [Names that say their kind](@ref rocksfs-names): 36 to 140 s against 2.6 to 3.0 s for a block of
-writes, when every new file was checked with a seek). Since 1.2 a write does not seek, and the
+writes, when every new file was checked with a seek). Since 1.2.0 a write does not seek, and the
 walks still do.
 
 ---
@@ -359,11 +387,12 @@ neither RocksDB.jl's high-level API nor RocksFS wraps them yet.
 - **`scan` loads everything** under its directory into memory; `eachfile` goes one file at a time.
 - **No unmount.** A mount point stays a directory for the life of the base.
 - **Paths are restricted** to a small ASCII alphabet, a file name has an extension, and a
-  directory name has no dot (see the [reference](@ref rocksfs-paths)).
+  directory name has no dot or ends in `.dir` (see the [reference](@ref rocksfs-paths)).
 - **Large values beside small files slow the walks.** A seek reads the block of the next key in
   each file of the column family. Mount the directories of large values.
-- **A base written by 1.1** can hold paths that 1.2 does not accept. They are found with
-  `invalidpaths` and renamed with `mv`; a mount point whose name has a dot cannot be renamed.
+- **A base written by 1.1 or 1.2.0** can hold paths that 1.2.1 does not accept. They are found with
+  `invalidpaths` and renamed with `mv`; a mount point of 1.1 whose name has a dot and does not
+  end in `.dir` cannot be renamed.
 - **A closed handle** gives an `FSError` on every operation: RocksDB itself would crash the process
   (see the [reference](@ref rocksfs-close-isopen)).
 - **Backups come from the writer.** A read-only handle refuses: its backup would miss what the
@@ -411,6 +440,7 @@ The conclusion for running RocksFS:
 What the functions above are made of, for whoever works on RocksFS itself. None is exported.
 
 ```@docs
+DIR_SUFFIX
 pathkind
 checkpath
 checkfile

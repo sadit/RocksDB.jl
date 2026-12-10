@@ -7,8 +7,9 @@ of one; contents are bytes (JSON most of the time, but anything: text, raw vecto
 - **Paths** are text: `/users/u01/account.json`. They start with `/`, never end with one, and every component uses a
   fixed alphabet (letters, digits, `.`, `_`, `-`), so nothing a visitor types reaches a path raw.
 - **A name says what it is**: a file name is a stem, a dot and an extension of 1 to 16 letters or digits
-  (`account.json`, `001.json`, `v.f32`); a directory name has no dot (`users`, `u01`). So a path is the path of a file
-  or of a directory by its text alone, never both, and no write has to read the base to keep it that way.
+  (`account.json`, `001.json`, `v.f32`); a directory name has no dot (`users`, `u01`), or it ends in `.dir`, and then
+  its stem can have dots (`v1.2.dir`). So a path is the path of a file or of a directory by its text alone, never
+  both, and no write has to read the base to keep it that way.
 - **Directories are implicit**: a directory exists while some file lives under it (as in git). Since RocksDB keeps
   keys sorted, a directory is a key prefix: `readdir` walks the prefix jumping from one child to the next with a
   `seek`, and `rm(…; recursive=true)` is one range deletion.
@@ -51,21 +52,37 @@ Base.showerror(io::IO, e::FSError) = print(io, "RocksFS.", e.op, "(", repr(e.pat
 # \z, not $: `$` also matches before a final newline. No length cap on a name: it may be as long as an identifier is
 # (2026-12-09). The extension has a cap, so that a dot inside an identifier is not taken for one by accident.
 const FILENAME = r"^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,16}\z"
-const DIRNAME = r"^[A-Za-z0-9_-]+\z"
+# A directory name has no dot, or it ends in `.dir` after a stem that can have dots (1.2.1).
+const DIRNAME = r"^(?:[A-Za-z0-9_-]+|[A-Za-z0-9._-]+\.dir)\z"
+
+"""
+    DIR_SUFFIX
+
+`".dir"`, the end of the name of a directory whose stem has dots, as `v1.2.dir`. Since 1.2.1 a name that ends in it is
+the name of a directory, so `dir` is not the extension of a file. Names are case sensitive, as the keys of the base
+are: `x.DIR` and `x.Dir` do not end in it, and they are names of files.
+"""
+const DIR_SUFFIX = ".dir"
 
 """
     isfilename(name) -> Bool
 
 Whether `name` can be the name of a file: a stem of one or more letters, digits, `.`, `_` and `-`, a dot, and an
-extension of 1 to 16 letters or digits (`account.json`, `001.json`, `a.b.txt`, `v.f32`).
+extension of 1 to 16 letters or digits (`account.json`, `001.json`, `a.b.txt`, `v.f32`, `a.dir.json`). The one
+extension that a file cannot have is `dir`, in lower case: `x.dir` is the name of a directory ([`isdirname`](@ref)).
+Names are case sensitive, so `x.DIR` is the name of a file.
 """
-isfilename(name::AbstractString) = occursin(FILENAME, name)
+isfilename(name::AbstractString) = occursin(FILENAME, name) && !endswith(name, DIR_SUFFIX)
 
 """
     isdirname(name) -> Bool
 
-Whether `name` can be the name of a directory: one or more letters, digits, `_` and `-`, without a dot (`users`,
-`u_01-JE`).
+Whether `name` can be the name of a directory. It has one of two forms:
+
+- one or more letters, digits, `_` and `-`, without a dot (`users`, `u_01-JE`);
+- a stem of one or more letters, digits, `.`, `_` and `-`, and `.dir` (`v1.2.dir`, `model-0.6b.dir`, `a.dir`). The
+  stem can have dots, so a name that comes from data, such as a version, is the name of a directory with `.dir` after
+  it. Names are case sensitive: only `.dir` in lower case marks a directory, and `x.DIR` is the name of a file.
 """
 isdirname(name::AbstractString) = occursin(DIRNAME, name)
 
@@ -73,17 +90,17 @@ isdirname(name::AbstractString) = occursin(DIRNAME, name)
     isvalidname(name) -> Bool
 
 Whether `name` can be one component of a path: the name of a file ([`isfilename`](@ref)) or of a directory
-([`isdirname`](@ref)). A name with a dot that is not a file name (`v1.`, `.json`, `a.b_c`, `.`, `..`) is not valid.
+([`isdirname`](@ref)). A name with a dot that is neither (`v1.`, `.json`, `a.b_c`, `.dir`, `.`, `..`) is not valid.
 """
 isvalidname(name::AbstractString) = isfilename(name) || isdirname(name)
 
-const NAMES_HELP = "a directory name has letters, digits, '_' and '-'; a file name is a stem, a dot and an extension " *
-                   "of 1 to 16 letters or digits"
+const NAMES_HELP = "a directory name has letters, digits, '_' and '-', or a stem that can also have dots and then " *
+                   "'.dir'; a file name is a stem, a dot and an extension of 1 to 16 letters or digits other than 'dir'"
 
 """
 The path as a `String`, after checking its form, and whether it is the path of a file (`true`) or of a directory
 (`false`); throws `FSError(op, …)` when it is neither. Every component but the last is a directory name; the last is
-a file name or a directory name. `/` is a directory.
+a file name or a directory name ([`isfilename`](@ref), [`isdirname`](@ref)). `/` is a directory.
 """
 function pathkind(path::AbstractString, op::Symbol)
     p = String(path)
@@ -98,7 +115,7 @@ function pathkind(path::AbstractString, op::Symbol)
         elseif isfilename(c)
             c.offset + c.ncodeunits == nbytes ||
                 throw(FSError(op, p, "$(repr(String(c))) is the name of a file (it has an extension), and it is used " *
-                                     "as a directory"))
+                                     "as a directory: a directory name has no dot, or it ends in '.dir'"))
             isfile_ = true
         else
             throw(FSError(op, p, "invalid name $(repr(String(c))): " * NAMES_HELP))
@@ -113,7 +130,8 @@ checkpath(path::AbstractString, op::Symbol) = pathkind(path, op)[1]
 "The path as a `String`, after checking that it is the path of a file; throws `FSError(op, …)` otherwise."
 function checkfile(path::AbstractString, op::Symbol)
     p, isfile_ = pathkind(path, op)
-    isfile_ || throw(FSError(op, p, "is the path of a directory: the name of a file ends with a dot and an extension"))
+    isfile_ || throw(FSError(op, p, "is the path of a directory: the name of a file ends with a dot and an extension " *
+                                    "other than 'dir'"))
     p
 end
 
@@ -173,7 +191,8 @@ function openfs(dir::AbstractString; readonly::Bool=false, kwargs...)
         n == "default" && continue
         startswith(n, "/") && n != "/" && !endswith(n, "/") && all(isdirname, eachsplit(SubString(n, 2), '/')) ||
             throw(FSError(:openfs, String(dir), "column family $(repr(n)) is not a RocksFS mount point: a mount point " *
-                                                "is the path of a directory, and a directory name has no dot"))
+                                                "is the path of a directory, and a directory name has no dot, or it " *
+                                                "ends in '.dir'"))
     end
     readonly || mkpath(dir)
     db = RocksDB.opendb(String(dir); column_families=names, read_only=readonly, kwargs...)
@@ -573,8 +592,8 @@ end
 """
     write(fs, path, data) -> number of bytes
 
-Writes a file (creating its directories). `path` is the path of a file: its name has an extension, and no name above
-it has one. Nothing is read from the base.
+Writes a file (creating its directories). `path` is the path of a file: its name has an extension, and every name
+above it is the name of a directory ([`isdirname`](@ref)). Nothing is read from the base.
 """
 function Base.write(fs::FS, path::AbstractString, data::Union{AbstractString,AbstractVector{UInt8}})
     b = write(Batch(fs, Op[]), path, data)
@@ -716,9 +735,11 @@ end
     invalidpaths(fs) -> Vector{String}
 
 The paths stored in the base that are not the path of a file by the rules of names ([`isfilename`](@ref),
-[`isdirname`](@ref)), sorted. A base written by RocksFS 1.2 or later has none. A base written by RocksFS 1.1 can have
-some: a file without an extension, or under a directory whose name has a dot. Such a file cannot be read or written by
-its path; `mv(fs, src, dst)` gives it a valid one. It walks every key of the base, without the contents.
+[`isdirname`](@ref)), sorted. A base written by RocksFS 1.2.1 or later has none. A base written by RocksFS 1.1 can have
+some: a file without an extension, or under a directory whose name has a dot and does not end in `.dir`. A base
+written by RocksFS 1.2.0 can have one kind: a file with the extension `dir`, which since 1.2.1 is the name of a directory.
+Such a file cannot be read or written by its path; `mv(fs, src, dst)` gives it a valid one. It walks every key of the
+base, without the contents.
 """
 function invalidpaths(fs::FS)
     checkopen(fs, :invalidpaths)

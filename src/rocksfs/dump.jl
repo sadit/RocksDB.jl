@@ -392,8 +392,8 @@ function add!(g::Ingest, path::AbstractString, data::AbstractVector{UInt8})
     catch e
         e isa FSError || rethrow()
         throw(FSError(g.op, e.path, e.msg * ". What is brought holds a path that is not the path of a file by the " *
-                                    "rules of names of RocksFS 1.2; a dump or a base written by RocksFS 1.1 can hold " *
-                                    "such names: rename them in the base (`invalidpaths`, `mv`) and bring it again"))
+                                    "rules of names of RocksFS 1.2.1; a dump or a base written by RocksFS 1.1 or 1.2.0 can " *
+                                    "hold such names: rename them in the base (`invalidpaths`, `mv`) and bring it again"))
     end
     g.under === nothing || startswith(p, dirprefix(g.under)) || throw(FSError(g.op, p, "is not under $(g.under)"))
     p > g.last || throw(FSError(g.op, p, "the paths are not in increasing order (after $(repr(g.last)))"))

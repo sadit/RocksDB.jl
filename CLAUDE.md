@@ -327,6 +327,16 @@ streams). Users write `using RocksDB, RocksDB.RocksFS`. Decisions:
   message changes. The notes for a program written for 1.1 are in
   `docs/src/rocksfs/index.md` ("Incompatible changes in 1.2.0") and in
   the README.
+- **A directory name can end in `.dir` (1.2.1, 2026-12-10).** A name
+  without `.dir` cannot have a dot and be a directory; a name that ends
+  in `.dir` is a directory, and its stem can have dots (`v1.2.dir`), for
+  names that come from data. `dir` is no longer an extension of a file
+  (`isfilename` is `FILENAME` and not ending in `DIR_SUFFIX`; `DIRNAME`
+  has the two forms). Names are case sensitive, as the keys are: `x.DIR`
+  is a file name. A file that 1.2.0 wrote as `thing.dir` is listed by
+  `invalidpaths` and renamed with `mv`. The notes are in
+  `docs/src/rocksfs/index.md` ("Incompatible changes in 1.2.1") and in
+  the README.
 
 ## Suggested follow-ups (not yet implemented)
 

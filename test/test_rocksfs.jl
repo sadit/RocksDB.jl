@@ -17,11 +17,24 @@ tmp() = joinpath(mktempdir(), "fs")
         @test isdirname("users") && isdirname("u_01-JE") && isdirname("001") && isdirname(repeat("a", 300))
         @test !isdirname("users.d") && !isdirname("") && !isdirname(".") && !isdirname("..") && !isdirname("a/b")
         @test !isdirname("año") && !isdirname("a b") && !isdirname("abc\n") && !isdirname("a\nb")
+        # or a stem, which can have dots, and `.dir` (1.2.1): then it is not the name of a file
+        @test isdirname("a.dir") && isdirname("v1.2.dir") && isdirname("model-0.6b.dir") && isdirname("u_01-JE.dir")
+        @test isdirname("a.json.dir") && isdirname("a.dir.dir") && isdirname(repeat("a.", 150) * "dir")
+        @test !isfilename("a.dir") && !isfilename("v1.2.dir") && !isfilename("a.json.dir")
+        @test !isdirname(".dir") && !isfilename(".dir") && !isvalidname(".dir")          # the stem is not empty
+        @test !isdirname("a.dir\n") && !isdirname("año.dir") && !isdirname("a b.dir") && !isdirname("a/b.dir")
+        @test isdirname("dir") && !isdirname("a.dirs") && isfilename("a.dirs") && isfilename("a.di")
+        # `.dir` before another extension is inside the stem of a file name
+        @test isfilename("a.dir.json") && !isdirname("a.dir.json") && isfilename("v1.2.dir.txt")
+        # names are case sensitive, as the keys of the base are: only `.dir` in lower case marks a directory
+        @test isfilename("x.DIR") && isfilename("x.Dir") && isfilename("x.dIR") && isfilename("v1.2.DIR")
+        @test !isdirname("x.DIR") && !isdirname("x.Dir") && !isdirname("v1.2.DIR")
         # a name is one or the other, and a name with a dot that is not a file name is nothing
         @test isvalidname("account.json") && isvalidname("users")
         @test !isvalidname("v1.") && !isvalidname(".json") && !isvalidname("a.b_c") && !isvalidname(".") && !isvalidname("..")
         @test all(n -> isvalidname(n) == (isfilename(n) || isdirname(n)) && !(isfilename(n) && isdirname(n)),
-                  ("a", "a.b", "a.", ".a", "a.b.c", "a-b", "a_b.c-d", ""))
+                  ("a", "a.b", "a.", ".a", "a.b.c", "a-b", "a_b.c-d", "", "a.dir", "a.DIR", "a.dir.b", "a.b.dir", ".dir",
+                   "dir", "a.dir.dir"))
         openfs(tmp()) do fs
             for bad in ("", "a.txt", "/a.txt/", "//a.txt", "/a//b.txt", "/a/../b.txt", "/a/./b.txt", "/a b.txt", "/ñ.txt",
                         "/abc.txt\n", "/a\n/b.txt", "/a/v1.", "/a/.json", "/a/b." * repeat("x", 17))
@@ -51,6 +64,112 @@ tmp() = joinpath(mktempdir(), "fs")
             rm(fs, "/d/f.txt"; recursive=true)                           # recursive on a file is the file
             @test !ispath(fs, "/d")
         end
+    end
+
+    @testset "a directory whose name has dots ends in .dir (1.2.1)" begin
+        root = mktempdir()
+        at(n) = joinpath(root, n)
+        fs = openfs(at("fs"))
+        # a name that comes from data, such as a version or the name of a model, is a directory with `.dir` after it
+        write(fs, "/models/m-0.6b.dir/config.json", "{}")
+        write(fs, "/models/m-0.6b.dir/weights/000.f32", UInt8[1, 2, 3])
+        write(fs, "/models/v1.2.dir/notes.txt", "one")
+        write(fs, "/models/plain/notes.txt", "two")
+        @test isdir(fs, "/models/m-0.6b.dir") && !isfile(fs, "/models/m-0.6b.dir") && ispath(fs, "/models/v1.2.dir")
+        @test !isdir(fs, "/models/absent-1.0.dir") && !ispath(fs, "/models/absent-1.0.dir")
+        @test readdir(fs, "/models") == ["m-0.6b.dir", "plain", "v1.2.dir"]
+        @test readdir(fs, "/models/m-0.6b.dir") == ["config.json", "weights"]
+        @test read(fs, "/models/v1.2.dir/notes.txt", String) == "one"
+        @test get(fs, "/models/v1.2.dir/absent.txt", nothing) === nothing
+        @test filepaths(fs, "/models/m-0.6b.dir") == ["/models/m-0.6b.dir/config.json", "/models/m-0.6b.dir/weights/000.f32"]
+        @test length(scan(fs, "/models/v1.2.dir")) == 1
+        @test glob(fs, "/models/*.dir") == ["/models/m-0.6b.dir", "/models/v1.2.dir"]
+        @test glob(fs, "/models/*.dir/*.json") == ["/models/m-0.6b.dir/config.json"]
+        @test glob(fs, "/models/v1.2.dir") == ["/models/v1.2.dir"]
+        @test find(fs, "/models"; type=:dir, name="*.dir") == ["/models/m-0.6b.dir", "/models/v1.2.dir"]
+        @test find(fs, "/models/m-0.6b.dir"; type=:file) ==
+              ["/models/m-0.6b.dir/config.json", "/models/m-0.6b.dir/weights/000.f32"]
+        # it is a directory for every function, and never a file
+        @test_throws FSError write(fs, "/models/v1.2.dir", "x")
+        @test_throws FSError read(fs, "/models/v1.2.dir")
+        @test_throws FSError get(fs, "/models/v1.2.dir", nothing)
+        @test_throws FSError rm(fs, "/models/v1.2.dir")                       # a directory needs recursive
+        @test_throws FSError mv(fs, "/models/plain/notes.txt", "/models/v1.2.dir")
+        # `.dir` inside the stem of a file name, and a name with a dot that is neither a file nor a directory
+        write(fs, "/models/a.dir.json", "a file")
+        @test isfile(fs, "/models/a.dir.json") && !isdir(fs, "/models/a.dir.json")
+        @test_throws FSError write(fs, "/models/a.dir.json/x.txt", "x")       # a file name used as a directory
+        @test_throws FSError write(fs, "/models/v1.2/notes.txt", "x")         # a dot, and no `.dir`: `v1.2` is a file name
+        @test_throws FSError write(fs, "/models/.dir/notes.txt", "x")         # no stem
+        @test_throws FSError isdir(fs, "/models/v1.")
+        # names are case sensitive: `x.DIR` and `x.Dir` are files, beside the directory `x.dir`
+        write(fs, "/case/x.DIR", "a file")
+        write(fs, "/case/x.Dir", "another file")
+        write(fs, "/case/x.dir/inside.txt", "under the directory")
+        @test isfile(fs, "/case/x.DIR") && isfile(fs, "/case/x.Dir") && isdir(fs, "/case/x.dir")
+        @test !isdir(fs, "/case/x.DIR") && !isfile(fs, "/case/x.dir")
+        @test readdir(fs, "/case") == ["x.DIR", "x.Dir", "x.dir"]
+        @test read(fs, "/case/x.DIR", String) == "a file"
+        @test read(fs, "/case/x.dir/inside.txt", String) == "under the directory"
+        @test_throws FSError write(fs, "/case/x.DIR/inside.txt", "x")         # a file name used as a directory
+        @test find(fs, "/case"; type=:file) == ["/case/x.DIR", "/case/x.Dir", "/case/x.dir/inside.txt"]
+        @test find(fs, "/case"; type=:dir, mindepth=1) == ["/case/x.dir"]
+        rm(fs, "/case/x.dir"; recursive=true)
+        @test readdir(fs, "/case") == ["x.DIR", "x.Dir"] && read(fs, "/case/x.DIR", String) == "a file"
+        rm(fs, "/case/x.DIR")
+        @test readdir(fs, "/case") == ["x.Dir"]
+        # mv into such a directory, and a batch that writes under two of them and removes another
+        mv(fs, "/models/plain/notes.txt", "/models/v1.2.dir/moved.txt")
+        @test readdir(fs, "/models/v1.2.dir") == ["moved.txt", "notes.txt"] && !ispath(fs, "/models/plain")
+        batch(fs) do b
+            write(b, "/models/v2.0.dir/a.txt", "a")
+            write(b, "/models/v2.0.dir/sub.1.dir/b.txt", "b")
+            rm(b, "/models/v1.2.dir"; recursive=true)
+        end
+        @test readdir(fs, "/models") == ["a.dir.json", "m-0.6b.dir", "v2.0.dir"]
+        @test readdir(fs, "/models/v2.0.dir") == ["a.txt", "sub.1.dir"]
+        @test read(fs, "/models/v2.0.dir/sub.1.dir/b.txt", String) == "b"
+        # a recursive removal takes the directory and leaves its neighbours, also one whose name starts the same
+        write(fs, "/models/v2.0.dir.txt", "a file whose stem ends in .dir")
+        write(fs, "/models/v2.dir/c.txt", "c")
+        rm(fs, "/models/v2.0.dir"; recursive=true)
+        @test readdir(fs, "/models") == ["a.dir.json", "m-0.6b.dir", "v2.0.dir.txt", "v2.dir"]
+        @test_throws FSError rm(fs, "/models/v2.0.dir"; recursive=true)       # it is not there any more
+        rm(fs, "/models/v2.0.dir"; recursive=true, force=true)
+        # a mount point with such a name, which is the name of its column family, and reopening
+        mount!(fs, "/vec/e-1.5.dir")
+        @test_throws FSError mount!(fs, "/vec/e-1.5.DIR")                     # the path of a file
+        write(fs, "/vec/e-1.5.dir/000.f32", UInt8[9, 9])
+        @test mounts(fs) == ["/vec/e-1.5.dir"] && readdir(fs, "/vec") == ["e-1.5.dir"]
+        @test RocksDB.get(fs.db, "/000.f32"; cf=fs.db.column_families["/vec/e-1.5.dir"]) == UInt8[9, 9]
+        before = scan(fs)
+        close(fs)
+        fs = openfs(at("fs"))
+        @test mounts(fs) == ["/vec/e-1.5.dir"] && scan(fs) == before
+        @test read(fs, "/vec/e-1.5.dir/000.f32") == UInt8[9, 9]
+        # a dump and a load keep the names and the mount point
+        RocksFS.dump(fs, at("dump"))
+        loaded = RocksFS.load(at("dump"), at("loaded"))
+        @test scan(loaded) == before && mounts(loaded) == ["/vec/e-1.5.dir"]
+        close(loaded)
+        RocksFS.dump(fs, at("dump-dir"); path="/models/m-0.6b.dir")
+        other = openfs(at("other"))
+        @test import!(other, at("dump-dir")) == 2
+        @test filepaths(other) == ["/models/m-0.6b.dir/config.json", "/models/m-0.6b.dir/weights/000.f32"]
+        close(other)
+        # a file that RocksFS 1.2.0 wrote with the extension `dir` has, since 1.2.1, the path of a directory
+        put!(fs.db, "/old/thing.dir", "a file of 1.2.0")
+        @test invalidpaths(fs) == ["/old/thing.dir"]
+        @test "thing.dir" in readdir(fs, "/old")                              # the walks still list what is there
+        @test_throws FSError read(fs, "/old/thing.dir")                       # not reachable by its path
+        @test !isfile(fs, "/old/thing.dir")
+        RocksFS.dump(fs, at("dump-old"))
+        err = try RocksFS.load(at("dump-old"), at("loaded-old")); nothing catch e; e end
+        @test err isa FSError && err.path == "/old/thing.dir" && occursin("1.2.0", err.msg)
+        mv(fs, "/old/thing.dir", "/old/thing.bin")
+        @test invalidpaths(fs) == String[] && read(fs, "/old/thing.bin", String) == "a file of 1.2.0"
+        close(fs)
+        @test isempty(filter(startswith(".rocksfs-ingest-"), readdir(root)))   # no SST files left behind
     end
 
     @testset "files and directories" begin

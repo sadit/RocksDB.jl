@@ -1,6 +1,6 @@
 name = "RocksDB"
 uuid = "ed16a602-456b-4bce-8851-d9cfcf778d34"
-version = "1.2.0"
+version = "1.2.1"
 authors = ["Eric S. Tellez <donsadit@gmail.com>"]
 
 [deps]

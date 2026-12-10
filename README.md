@@ -129,8 +129,9 @@ indexing and iteration are.
 
 Keys are paths, values are the files' contents; directories are implicit, and several writes and
 removals go together in one atomic batch. A file name ends with a dot and an extension
-(`account.json`), and a directory name has no dot (`users`), so a path is the path of a file or of
-a directory by its text, never both, and a write reads nothing from the base. Column families
+(`account.json`), and a directory name has no dot (`users`) or ends in `.dir` (`v1.2.dir`), so a
+path is the path of a file or of a directory by its text, never both, and a write reads nothing
+from the base. Column families
 become directories mounted on the root.
 
 ```julia
@@ -166,7 +167,7 @@ binary keys in column families and as paths (a full-text index of about 340,000 
 records of a vector index of about 80,000): reads cost about the same (0.1 % more on a full-text
 query that reads its posting lists from the base; 0.71 against 0.58 ms for 100 records by id), and
 so does disk (2 % more). Those two indexes were measured on 2026-12-09, with version 1.1. A write
-reads nothing since 1.2, so a batch costs what the same keys cost in a RocksDB batch: measured on
+reads nothing since 1.2.0, so a batch costs what the same keys cost in a RocksDB batch: measured on
 2026-12-10, 1,000 new records with a lookup entry each (2,000 new files) took 4.9 ms in a RocksFS
 batch and 5.6 ms as a raw `WriteBatch` of the same keys (median of 20 batches, on a base of 80,000
 such records; the difference is within the noise of the run).
@@ -181,8 +182,8 @@ checkpoint copies it in milliseconds, backups are incremental, and a dump is rep
 
 **When not to use it.** One process writes (others open the base read-only, and see it as it was
 when they opened it); a write replaces a whole file (no append, no seek, no metadata); names are
-ASCII letters, digits, `.`, `_` and `-`, a file name has an extension and a directory name has no
-dot; it is not a mounted file system, so `ls` and editors need a dump; large blobs (hundreds of
+ASCII letters, digits, `.`, `_` and `-`, a file name has an extension, and a directory name has no
+dot or ends in `.dir`; it is not a mounted file system, so `ls` and editors need a dump; large blobs (hundreds of
 MB) are better as plain files beside it, and values of megabytes in a directory mounted on its own
 column family (`mount!`), because a walk of a directory reads the blocks next to it; empty
 directories do not exist.
@@ -190,18 +191,33 @@ directories do not exist.
 The measurements were made on a two-socket Xeon server with an XFS disk, one thread, page cache
 warm. The manual has a tutorial, the reference and the design of RocksFS.
 
+#### Incompatible changes in 1.2.1
+
+Version 1.2.1 (2026-12-10) adds one form of directory name in RocksFS: a name that ends in `.dir`
+is the name of a directory, and its stem can have dots (`v1.2.dir`, `model-0.6b.dir`). A name
+that comes from data, such as a version, then names a directory without a change of its dots. A
+name without `.dir` still cannot have a dot and be a directory. The kind of a path is still read
+from its text, so a write still reads nothing. A program written for 1.2.0 changes this:
+
+- No file has the extension `dir`: `thing.dir` is the name of a directory. Names are case
+  sensitive, as the keys of the base are, so `thing.DIR` is the name of a file.
+- `isfilename("thing.dir")` is `false`, and `isdirname("v1.2.dir")` is `true`.
+- A file that 1.2.0 wrote with the extension `dir` cannot be read by its path. `invalidpaths(fs)`
+  lists it, and `mv` gives it another extension.
+
 #### Incompatible changes in 1.2.0
 
 Version 1.2.0 (2026-12-10) changes what a name can be in RocksFS. In 1.1 any name could be a file
 or a directory, and every write read the base to check that a path was not both. Measured on
 2026-12-10 on an index built in blocks that write 20,000 new small files each: with values of
 megabytes in the same column family, a block took 36 to 140 s instead of 3 s, because the check of
-a new file is a seek, and a seek reads the block of the next key in each file. In 1.2 the name
+a new file is a seek, and a seek reads the block of the next key in each file. In 1.2.0 the name
 says its kind, and no write reads the base. A program written for 1.1 changes this:
 
 - Every file has an extension of 1 to 16 letters or digits: `/users/ana/visits.txt`, not
   `/users/ana/visits`.
 - No directory, and no mount point, has a dot in its name: `/v1_2/notes.md`, not `/v1.2/notes.md`.
+  (Since 1.2.1 a directory name can also end in `.dir`: `/v1.2.dir/notes.md`.)
 - `read`, `get` and `write` take the path of a file. `readdir`, `scan`, `mount!`, and the `path`
   of `RocksFS.dump` and `import!` take the path of a directory. `rm` of the path of a directory
   needs `recursive=true`.
